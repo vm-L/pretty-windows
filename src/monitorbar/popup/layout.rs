@@ -1,5 +1,5 @@
 use super::{BrightnessRowGeom, HoverTarget, MonitorPopupInner, PrimaryItem, SubHoverTarget, SubLayout, SubRowRect, SubSpringState, SubmenuKind, BRIGHTNESS_ROW_H_DIP, MAX_BRIGHTNESS_ROWS, MAX_LIST_ROWS, PRIMARY_W_DIP, SUB_VERT_DAMPING, SUB_VERT_STIFFNESS, TIMER_POPUP_FLOW_ID};
-use super::super::config::{LeftClickAction, MetricItem, MonitorConfig};
+use super::super::config::{MetricItem, MonitorConfig};
 use crate::system::active_taskbar_surface_style;
 use crate::ui::glass::create_text_format;
 use crate::ui::{animated_closing_sub_rect, animated_primary_rect, clamp_sub_spring_rect, compute_submenu_vertical_span, popup_glass_recipe, sub_bud_start_rect, PopupAnimPhase, RectF, Spring1D, CLOSE_ANIM_DUR_S, DIVIDER_H_DIP, INNER_PAD_DIP, OPEN_SPRING_DAMPING, OPEN_SPRING_STIFFNESS, POPUP_ANIM_INTERVAL_MS, POPUP_FLOW_INTERVAL_MS, ROW_GAP_DIP, ROW_H_DIP, SHADOW_PAD_DIP, STEP_MENISCUS_DIP, SUB_WIDTH_DAMPING, SUB_WIDTH_STIFFNESS};
@@ -31,7 +31,7 @@ fn brightness_submenu_height_dip(display_rows: usize) -> f32 {
 }
 
 fn primary_rows_height_dip() -> f32 {
-    INNER_PAD_DIP * 2.0 + ROW_H_DIP * 6.0 + ROW_GAP_DIP * 5.0
+    INNER_PAD_DIP * 2.0 + ROW_H_DIP * 5.0 + ROW_GAP_DIP * 4.0
 }
 
 impl MonitorPopupInner {
@@ -70,7 +70,6 @@ impl MonitorPopupInner {
             SubmenuKind::Brightness => {
                 brightness_submenu_height_dip(self.brightness_snap.displays.len())
             }
-            SubmenuKind::LeftClick => INNER_PAD_DIP * 2.0 + ROW_H_DIP * 5.0 + ROW_GAP_DIP * 4.0,
             SubmenuKind::Display => INNER_PAD_DIP * 2.0 + ROW_H_DIP * 5.0 + ROW_GAP_DIP * 4.0,
             SubmenuKind::Settings => {
                 INNER_PAD_DIP * 2.0 + ROW_H_DIP * 3.0 + ROW_GAP_DIP + DIVIDER_H_DIP
@@ -103,7 +102,7 @@ impl MonitorPopupInner {
         RectF::new(left, top, left + pw, bottom)
     }
 
-    pub(super) fn primary_row_rects(&self) -> [(PrimaryItem, RectF); 6] {
+    pub(super) fn primary_row_rects(&self) -> [(PrimaryItem, RectF); 5] {
         let s = self.scale();
         let card = self.primary_card_rect();
         let inner = INNER_PAD_DIP * s;
@@ -122,16 +121,13 @@ impl MonitorPopupInner {
         let r3 = RectF::new(x0, y, x1, y + rh);
         y += rh + gap;
         let r4 = RectF::new(x0, y, x1, y + rh);
-        y += rh + gap;
-        let r5 = RectF::new(x0, y, x1, y + rh);
 
         [
             (PrimaryItem::WiFi, r0),
             (PrimaryItem::Bluetooth, r1),
             (PrimaryItem::Brightness, r2),
-            (PrimaryItem::LeftClick, r3),
-            (PrimaryItem::Display, r4),
-            (PrimaryItem::Settings, r5),
+            (PrimaryItem::Display, r3),
+            (PrimaryItem::Settings, r4),
         ]
     }
 
@@ -397,16 +393,6 @@ impl MonitorPopupInner {
                     target: Some(SubHoverTarget::BrightnessMoreSettings),
                     rect: RectF::new(sx0, sy, sx1, sy + rh),
                 });
-            }
-            SubmenuKind::LeftClick => {
-                for action in LeftClickAction::ALL {
-                    let r = RectF::new(sx0, sy, sx1, sy + rh);
-                    rows.push(SubRowRect {
-                        target: Some(SubHoverTarget::LeftClickPreset(action)),
-                        rect: r,
-                    });
-                    sy = r.bottom + gap;
-                }
             }
             SubmenuKind::Display => {
                 for item in MetricItem::ALL {

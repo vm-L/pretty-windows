@@ -228,28 +228,6 @@ impl MonitorPopupInner {
                     );
                 }
             }
-            PrimaryItem::LeftClick => {
-                let p0 = D2D_POINT_2F {
-                    x: cx - 3.2 * s,
-                    y: cy - 4.4 * s,
-                };
-                let p1 = D2D_POINT_2F {
-                    x: cx - 3.2 * s,
-                    y: cy + 4.4 * s,
-                };
-                let p2 = D2D_POINT_2F {
-                    x: cx - 0.6 * s,
-                    y: cy + 1.9 * s,
-                };
-                let p3 = D2D_POINT_2F {
-                    x: cx + 3.2 * s,
-                    y: cy + 1.5 * s,
-                };
-                self.rt.DrawLine(p0, p1, brush, 1.3 * s, st);
-                self.rt.DrawLine(p1, p2, brush, 1.3 * s, st);
-                self.rt.DrawLine(p2, p3, brush, 1.3 * s, st);
-                self.rt.DrawLine(p3, p0, brush, 1.3 * s, st);
-            }
             PrimaryItem::Display => {
                 for dx in [-3.1 * s, 1.1 * s] {
                     for dy in [-3.1 * s, 1.1 * s] {

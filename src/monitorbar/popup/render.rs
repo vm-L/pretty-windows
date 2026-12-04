@@ -1,12 +1,11 @@
 use super::{HoverTarget, MonitorPopupInner, SubHoverTarget, SubLayout, SubmenuKind};
 use super::super::brightness::{format_brightness_pct, BrightnessMode};
-use super::super::config::{LeftClickAction, MonitorConfig};
+use super::super::config::MonitorConfig;
 use crate::color::Rgb;
 use crate::system::{active_taskbar_surface_style, resolve_unified_accent};
 use crate::ui::glass::{build_unified_menu_geometry, create_dc_render_target, d2d_color_rgb, d2d_rect, danger_text_color, draw_divider, draw_geometry_rim, draw_glass_interior, draw_glass_slider, draw_pill_switch, draw_row_highlight, draw_text_in_rect, draw_text_in_rect_measured, draw_unified_shadows, identity_matrix, muted_text_color, primary_text_color, update_silk_bitmap};
 use crate::ui::{animated_primary_rect, compute_halo_pair, ease_out_cubic, ease_retract, popup_glass_recipe, rgb_luma, row_stagger_dy, window_master_alpha, PopupAnimPhase, RectF};
 use std::mem::ManuallyDrop;
-use std::path::Path;
 use std::time::Instant;
 use windows::Foundation::Numerics::Matrix3x2;
 use windows::Win32::Foundation::{D2DERR_RECREATE_TARGET, RECT};
@@ -602,7 +601,6 @@ impl MonitorPopupInner {
                     .bt_devices
                     .get(idx)
                     .is_some_and(|d| d.is_connected),
-                Some(SubHoverTarget::LeftClickPreset(action)) => cfg.left_click == action,
                 Some(SubHoverTarget::DisplayMetric(item)) => cfg.is_visible(item),
                 Some(SubHoverTarget::SettingLock) => cfg.locked,
                 _ => false,
@@ -825,27 +823,6 @@ impl MonitorPopupInner {
                         &self.rt,
                         "更多屏幕设置",
                         RectF::new(r.left + 12.0 * s, r.top, r.right - 12.0 * s, r.bottom),
-                        fmt,
-                        primary_fg,
-                    );
-                }
-                Some(SubHoverTarget::LeftClickPreset(action)) => {
-                    let text = if action == LeftClickAction::CustomApp
-                        && !cfg.custom_app_path.is_empty()
-                    {
-                        let name = Path::new(&cfg.custom_app_path)
-                            .file_name()
-                            .and_then(|n| n.to_str())
-                            .unwrap_or("已选程序");
-                        format!("自定义 ({name})")
-                    } else {
-                        action.label().to_string()
-                    };
-                    draw_text_in_rect(
-                        &self.dwrite_factory,
-                        &self.rt,
-                        &text,
-                        RectF::new(r.left + 14.0 * s, r.top, r.right - 10.0 * s, r.bottom),
                         fmt,
                         primary_fg,
                     );

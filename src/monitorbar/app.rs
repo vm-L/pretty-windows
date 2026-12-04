@@ -1,8 +1,9 @@
 //! MonitorBar Win32 window host, taskbar synchronization, drag/click interaction, and lifecycle management.
 
-use super::actions::{execute_left_click_non_menu, pick_custom_app_file};
 use super::brightness::BrightnessHandle;
-use super::config::{load_or_create, save_config, LeftClickAction, MonitorConfig};
+use super::config::{load_or_create, save_config, MonitorConfig};
+use super::device_panel::DevicePanelPopup;
+use super::devices::DeviceMonitorHandle;
 use super::layout::MonitorLayout;
 use super::metrics::MetricsHandle;
 use super::popup::MonitorPopup;
@@ -14,9 +15,9 @@ use super::taskbar::{
 use super::wireless::WirelessHandle;
 use super::{
     WM_APP_MONITOR_BRIGHTNESS_UPDATED, WM_APP_MONITOR_CLOSE_SELF, WM_APP_MONITOR_CONFIG_CHANGED,
-    WM_APP_MONITOR_METRICS_UPDATED, WM_APP_MONITOR_PICK_CUSTOM_APP, WM_APP_MONITOR_POPUP_CLOSED,
-    WM_APP_MONITOR_RESET_POS, WM_APP_MONITOR_RESYNC_POS, WM_APP_MONITOR_TOGGLE_LOCK,
-    WM_APP_MONITOR_WIRELESS_UPDATED,
+    WM_APP_MONITOR_DEVICES_UPDATED, WM_APP_MONITOR_DEVICE_PANEL_CLOSED,
+    WM_APP_MONITOR_METRICS_UPDATED, WM_APP_MONITOR_POPUP_CLOSED, WM_APP_MONITOR_RESET_POS,
+    WM_APP_MONITOR_RESYNC_POS, WM_APP_MONITOR_TOGGLE_LOCK, WM_APP_MONITOR_WIRELESS_UPDATED,
 };
 use crate::color::{Rgb, NEUTRAL_BACKDROP_FALLBACK};
 use crate::system::{
@@ -32,7 +33,8 @@ use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use windows::core::w;
-use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Devices::HumanInterfaceDevice::HidD_GetHidGuid;
+use windows::Win32::Foundation::{HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::{
     D2D1CreateFactory, ID2D1Factory1, D2D1_FACTORY_TYPE_SINGLE_THREADED,
 };
@@ -46,12 +48,15 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyWindow, GetCursorPos, GetWindowLongPtrW,
     IsIconic, IsWindow, IsWindowVisible, KillTimer, LoadCursorW, PostMessageW, RegisterClassExW,
-    RegisterWindowMessageW, SetCursor, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-    CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HCURSOR, HICON, HWND_TOPMOST, IDC_ARROW, MA_NOACTIVATE,
-    SC_MINIMIZE, SWP_NOACTIVATE, SW_HIDE, SW_SHOWNA, WM_CAPTURECHANGED, WM_CONTEXTMENU, WM_DESTROY,
-    WM_DPICHANGED, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_RBUTTONDOWN,
-    WM_RBUTTONUP, WM_SETCURSOR, WM_SETTINGCHANGE, WM_SYSCOMMAND, WM_TIMER, WNDCLASSEXW,
-    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    RegisterDeviceNotificationW, RegisterWindowMessageW, SetCursor, SetTimer, SetWindowLongPtrW,
+    SetWindowPos, ShowWindow, UnregisterDeviceNotification, CS_HREDRAW, CS_VREDRAW,
+    DBT_DEVTYP_DEVICEINTERFACE, DEVICE_NOTIFY_WINDOW_HANDLE, DEV_BROADCAST_DEVICEINTERFACE_W,
+    GWLP_USERDATA, HCURSOR, HDEVNOTIFY, HICON, HWND_TOPMOST, IDC_ARROW, MA_NOACTIVATE, SC_MINIMIZE,
+    SWP_NOACTIVATE, SW_HIDE, SW_SHOWNA, WM_CAPTURECHANGED, WM_CONTEXTMENU, WM_DESTROY,
+    WM_DEVICECHANGE, WM_DPICHANGED, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE,
+    WM_POWERBROADCAST, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETTINGCHANGE, WM_SYSCOMMAND,
+    WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_POPUP,
 };
 
 const BAR_CLASS_NAME: windows::core::PCWSTR = w!("PrettyWindows_MonitorBar");
@@ -128,8 +133,17 @@ impl MonitorBarInstance {
             let metrics = MetricsHandle::start(hwnd, WM_APP_MONITOR_METRICS_UPDATED);
             let wireless = WirelessHandle::start(hwnd, WM_APP_MONITOR_WIRELESS_UPDATED);
             let brightness = BrightnessHandle::start(hwnd, WM_APP_MONITOR_BRIGHTNESS_UPDATED);
+            let devices = DeviceMonitorHandle::start(hwnd, WM_APP_MONITOR_DEVICES_UPDATED);
             let renderer =
                 MonitorRenderer::new_with_factories(&d2d_factory, dwrite_factory.clone())?;
+            let device_panel = DevicePanelPopup::new(
+                hwnd,
+                config_path.clone(),
+                Arc::clone(&cfg),
+                devices.clone(),
+                d2d_factory.clone(),
+                dwrite_factory.clone(),
+            )?;
             let popup = MonitorPopup::new(
                 hwnd,
                 config_path.clone(),
@@ -139,6 +153,22 @@ impl MonitorBarInstance {
                 d2d_factory,
                 dwrite_factory,
             )?;
+
+            let hid_notify = {
+                let filter = DEV_BROADCAST_DEVICEINTERFACE_W {
+                    dbcc_size: size_of::<DEV_BROADCAST_DEVICEINTERFACE_W>() as u32,
+                    dbcc_devicetype: DBT_DEVTYP_DEVICEINTERFACE.0,
+                    dbcc_reserved: 0,
+                    dbcc_classguid: HidD_GetHidGuid(),
+                    dbcc_name: [0],
+                };
+                RegisterDeviceNotificationW(
+                    HANDLE(hwnd.0),
+                    (&filter as *const DEV_BROADCAST_DEVICEINTERFACE_W).cast(),
+                    DEVICE_NOTIFY_WINDOW_HANDLE,
+                )
+                .ok()
+            };
 
             let taskbar_created_msg = RegisterWindowMessageW(w!("TaskbarCreated"));
 
@@ -156,9 +186,13 @@ impl MonitorBarInstance {
                 metrics,
                 wireless,
                 brightness,
+                devices,
+                hid_notify,
                 renderer,
                 popup,
                 popup_closed_at: None,
+                device_panel,
+                device_panel_closed_at: None,
                 bar_x: 0,
                 bar_y: 0,
                 bar_w: 222,
@@ -225,9 +259,13 @@ struct AppState {
     metrics: MetricsHandle,
     wireless: WirelessHandle,
     brightness: BrightnessHandle,
+    devices: DeviceMonitorHandle,
+    hid_notify: Option<HDEVNOTIFY>,
     renderer: MonitorRenderer,
     popup: MonitorPopup,
     popup_closed_at: Option<Instant>,
+    device_panel: DevicePanelPopup,
+    device_panel_closed_at: Option<Instant>,
     bar_x: i32,
     bar_y: i32,
     bar_w: i32,
@@ -257,10 +295,17 @@ impl AppState {
             return;
         }
         self.cleaned_up = true;
+        if let Some(hnotify) = self.hid_notify.take() {
+            unsafe {
+                let _ = UnregisterDeviceNotification(hnotify);
+            }
+        }
         self.popup.hide_immediately();
+        self.device_panel.hide_immediately();
         self.metrics.stop();
         self.wireless.stop();
         self.brightness.stop();
+        self.devices.stop();
         if self.drag_cursor_owned && !self.drag_cursor.is_invalid() {
             unsafe {
                 let _ = DestroyIcon(HICON(self.drag_cursor.0));
@@ -278,7 +323,8 @@ impl AppState {
     }
 
     fn desired_hover_target(&self) -> f32 {
-        if self.mouse_inside || self.dragging || self.popup.is_open() {
+        if self.mouse_inside || self.dragging || self.popup.is_open() || self.device_panel.is_open()
+        {
             1.0
         } else {
             0.0
@@ -316,7 +362,7 @@ impl AppState {
             accent: self.accent,
             hover_t: self.hover_t,
             dragging: self.dragging,
-            popup_open: self.popup.is_visible(),
+            popup_open: self.popup.is_visible() || self.device_panel.is_visible(),
         };
         if self.renderer.render(&input).is_ok() {
             self.renderer
@@ -345,6 +391,7 @@ impl AppState {
             if !self.hidden_by_guard {
                 self.hidden_by_guard = true;
                 self.popup.hide_immediately();
+                self.device_panel.hide_immediately();
                 unsafe {
                     let _ = ShowWindow(self.hwnd, SW_HIDE);
                 }
@@ -417,11 +464,28 @@ impl AppState {
 
         if force_render || was_hidden || os_hidden || changed_geom || changed_theme {
             self.render_now();
+            if changed_theme {
+                self.device_panel.refresh_theme(light_now);
+            }
         }
         self.popup.ensure_topmost();
     }
 
+    fn bar_anchor_rect(&self) -> RECT {
+        let cfg = self.cfg_snapshot();
+        let layout = MonitorLayout::compute(self.bar_h, self.dpi, &cfg);
+        RECT {
+            left: self.bar_x + layout.bg_rect.left.round() as i32,
+            top: self.bar_y,
+            right: self.bar_x + layout.bg_rect.right.round() as i32,
+            bottom: self.bar_y + self.bar_h,
+        }
+    }
+
     fn toggle_popup(&mut self, click_screen_x: i32) {
+        if self.device_panel.is_visible() {
+            self.device_panel.hide_immediately();
+        }
         if self.popup.is_open() {
             self.popup.hide_animated();
             return;
@@ -435,14 +499,7 @@ impl AppState {
             }
         }
         self.hover_t = 1.0;
-        let cfg = self.cfg_snapshot();
-        let layout = MonitorLayout::compute(self.bar_h, self.dpi, &cfg);
-        let anchor_rect = RECT {
-            left: self.bar_x + layout.bg_rect.left.round() as i32,
-            top: self.bar_y,
-            right: self.bar_x + layout.bg_rect.right.round() as i32,
-            bottom: self.bar_y + self.bar_h,
-        };
+        let anchor_rect = self.bar_anchor_rect();
         self.popup.show(
             anchor_rect,
             click_screen_x,
@@ -454,28 +511,28 @@ impl AppState {
         self.popup.ensure_topmost();
     }
 
-    fn handle_left_click(&mut self, click_screen_x: i32) {
-        let cfg = self.cfg_snapshot();
-        match cfg.left_click {
-            LeftClickAction::Menu => self.toggle_popup(click_screen_x),
-            LeftClickAction::CustomApp => {
-                if cfg.custom_app_path.trim().is_empty() {
-                    unsafe {
-                        let _ = PostMessageW(
-                            self.hwnd,
-                            WM_APP_MONITOR_PICK_CUSTOM_APP,
-                            WPARAM(0),
-                            LPARAM(0),
-                        );
-                    }
-                } else {
-                    let _ = execute_left_click_non_menu(cfg.left_click, &cfg.custom_app_path);
-                }
-            }
-            other => {
-                let _ = execute_left_click_non_menu(other, &cfg.custom_app_path);
+    fn toggle_device_panel(&mut self) {
+        if self.popup.is_visible() {
+            self.popup.hide_immediately();
+        }
+        if self.device_panel.is_open() {
+            self.device_panel.hide_immediately();
+            return;
+        }
+        if let Some(closed_at) = self.device_panel_closed_at.take() {
+            if closed_at.elapsed() < Duration::from_millis(POPUP_REOPEN_DEBOUNCE_MS) {
+                return;
             }
         }
+        self.hover_t = 1.0;
+        let anchor_rect = self.bar_anchor_rect();
+        self.device_panel
+            .show_above(anchor_rect, self.dpi, self.light_taskbar);
+        self.render_now();
+    }
+
+    fn handle_left_click(&mut self) {
+        self.toggle_device_panel();
     }
 }
 
@@ -673,7 +730,7 @@ unsafe extern "system" fn monitor_bar_wnd_proc(
                                 && pt.y >= state.bar_y
                                 && pt.y <= state.bar_y + state.bar_h;
                             if inside {
-                                state.handle_left_click(pt.x);
+                                state.handle_left_click();
                             }
                         }
                     }
@@ -699,9 +756,16 @@ unsafe extern "system" fn monitor_bar_wnd_proc(
             }
             LRESULT(0)
         }
+        WM_DEVICECHANGE | WM_POWERBROADCAST => {
+            if let Ok(state) = rc.try_borrow() {
+                state.devices.notify_hotplug();
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
         WM_DPICHANGED | WM_SETTINGCHANGE => {
             if let Ok(mut state) = rc.try_borrow_mut() {
                 state.sync_taskbar_and_render(true);
+                state.device_panel.refresh_backdrop_if_visible();
                 if msg == WM_DPICHANGED {
                     if let Ok((new_drag, new_owned)) = state.renderer.create_grabbing_cursor(state.dpi)
                     {
@@ -793,40 +857,30 @@ unsafe extern "system" fn monitor_bar_wnd_proc(
             notify_peer_taskbar_bar_resync(TaskbarBarSlot::MonitorBar);
             LRESULT(0)
         }
-        WM_APP_MONITOR_PICK_CUSTOM_APP => {
-            let current = if let Ok(mut state) = rc.try_borrow_mut() {
-                state.popup.hide_immediately();
-                Some(state.cfg_snapshot().custom_app_path)
-            } else {
-                None
-            };
-            if let Some(current) = current {
-                // Run the modal file picker without holding a RefCell borrow or topmost owner.
-                let chosen = pick_custom_app_file(HWND::default(), &current);
-                if IsWindow(hwnd).as_bool() {
-                    if let Ok(mut state) = rc.try_borrow_mut() {
-                        if let Some(chosen) = chosen {
-                            let updated = if let Ok(mut guard) = state.cfg.lock() {
-                                guard.custom_app_path = chosen;
-                                guard.left_click = LeftClickAction::CustomApp;
-                                Some(guard.clone())
-                            } else {
-                                None
-                            };
-                            if let Some(cfg) = updated {
-                                state.save_current_cfg(&cfg);
-                            }
-                        }
-                        state.ensure_hover_timer();
-                        state.render_now();
-                    }
-                }
+        WM_APP_MONITOR_DEVICES_UPDATED => {
+            if let Ok(state) = rc.try_borrow() {
+                state.device_panel.on_devices_updated();
+            }
+            LRESULT(0)
+        }
+        WM_APP_MONITOR_DEVICE_PANEL_CLOSED => {
+            if let Ok(mut state) = rc.try_borrow_mut() {
+                state.device_panel_closed_at = Some(Instant::now());
+                let mut pt = POINT::default();
+                state.mouse_inside = GetCursorPos(&mut pt).is_ok()
+                    && pt.x >= state.bar_x
+                    && pt.x <= state.bar_x + state.bar_w
+                    && pt.y >= state.bar_y
+                    && pt.y <= state.bar_y + state.bar_h;
+                state.ensure_hover_timer();
+                state.render_now();
             }
             LRESULT(0)
         }
         WM_APP_MONITOR_CLOSE_SELF => {
             if let Ok(mut state) = rc.try_borrow_mut() {
                 state.popup.hide_immediately();
+                state.device_panel.hide_immediately();
                 let _ = PostMessageW(state.host_hwnd, state.close_msg, WPARAM(0), LPARAM(0));
             }
             LRESULT(0)

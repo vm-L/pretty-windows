@@ -1,7 +1,7 @@
 use super::{HoverTarget, MonitorPopupInner, SubHoverTarget, SubmenuKind, MAX_BRIGHTNESS_ROWS, MAX_LIST_ROWS, TIMER_POPUP_FLOW_ID, WM_MOUSELEAVE_MSG};
-use super::super::{WM_APP_MONITOR_CLOSE_SELF, WM_APP_MONITOR_CONFIG_CHANGED, WM_APP_MONITOR_PICK_CUSTOM_APP, WM_APP_MONITOR_POPUP_CLOSED, WM_APP_MONITOR_RESET_POS, WM_APP_MONITOR_TOGGLE_LOCK};
+use super::super::{WM_APP_MONITOR_CLOSE_SELF, WM_APP_MONITOR_CONFIG_CHANGED, WM_APP_MONITOR_POPUP_CLOSED, WM_APP_MONITOR_RESET_POS, WM_APP_MONITOR_TOGGLE_LOCK};
 use super::super::actions::open_shell_target;
-use super::super::config::{save_config, LeftClickAction};
+use super::super::config::save_config;
 use super::super::wireless::{BtDeviceKind, WifiNetworkItem};
 use crate::ui::{accumulate_wheel_scroll, PopupAnimPhase};
 use std::cell::RefCell;
@@ -453,25 +453,6 @@ fn handle_sub_click(state: &mut MonitorPopupInner, target: SubHoverTarget) -> Su
         }
         SubHoverTarget::BrightnessMoreSettings => {
             SubClickOutcome::OpenSettingsAndClose("ms-settings:display")
-        }
-        SubHoverTarget::LeftClickPreset(action) => {
-            if action == LeftClickAction::CustomApp {
-                SubClickOutcome::HideImmediatelyAndPostOwner(WM_APP_MONITOR_PICK_CUSTOM_APP)
-            } else {
-                if let Ok(mut guard) = state.cfg.lock() {
-                    guard.left_click = action;
-                    save_config(&state.config_path, &guard);
-                }
-                unsafe {
-                    let _ = PostMessageW(
-                        state.owner_hwnd,
-                        WM_APP_MONITOR_CONFIG_CHANGED,
-                        WPARAM(0),
-                        LPARAM(0),
-                    );
-                }
-                SubClickOutcome::BeginClose
-            }
         }
         SubHoverTarget::DisplayMetric(item) => {
             let changed = if let Ok(mut guard) = state.cfg.lock() {

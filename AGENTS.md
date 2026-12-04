@@ -126,15 +126,30 @@ src/
 │       ├── host_windows.rs# 原生 Shell 宿主窗口枚举与跨监视器可见卡片坐标匹配
 │       └── renderer.rs# LayeredSurface 分层窗口双层液态丝绸与高光描边绘制
 ├── monitorbar/        # 独立的任务栏系统监控挂件模块（仅依赖 crate::color / crate::ui / crate::system）
-│   ├── mod.rs         # 模块导出、MonitorBarInstance 生命周期封装与 WM_APP +40..+49 常量
-│   ├── app.rs         # MonitorBar 主窗口状态机、拖拽/左键行为/右键菜单调度
-│   ├── config.rs      # MonitorBar.toml 持久化配置（enabled / locked / offset_x / left_click / show_*）
+│   ├── mod.rs         # 模块导出、MonitorBarInstance 生命周期封装与 WM_APP +40..+55 常量
+│   ├── app.rs         # MonitorBar 主窗口状态机、拖拽/左键设备面板/右键菜单调度与热插拔通知
+│   ├── config.rs      # MonitorBar.toml 持久化配置（enabled / locked / offset_x / show_* / [device_aliases]）
+│   ├── devices/       # 已连接设备与电量采集引擎（20+ 主流外设品牌与 5 大 OEM 平台 / XInput / 蓝牙 / 本机电池）
+│   │   ├── mod.rs     # 跨平台设备模型、多源去重合并、休眠保活、分类与单元测试
+│   │   ├── protocols/ # 跨平台外设 HID 协议子模块（logitech / mchose_oem / gaming_brands / gamepads）及单元测试
+│   │   ├── bluetooth.rs# [Windows] SetupDi 蓝牙电量/CoD 与 WinRT/Classic 真连接校验
+│   │   ├── hid/       # [Windows] 非阻塞 Overlapped HID 采集引擎与分品牌协议探针（mod.rs / brands.rs）
+│   │   ├── xinput.rs  # [Windows] 动态加载 XInput 手柄电量查询
+│   │   ├── system_battery.rs# [Windows] 本机笔记本/UPS 电池采集（台式机自动隐藏）
+│   │   └── worker.rs  # [Windows] 面板开关按需轮询与热插拔防抖后台工作线程
+│   ├── device_panel/  # 左键 Liquid Glass 已连接设备电量浮窗面板
+│   │   ├── mod.rs     # DevicePanelPopup 公开控制器、动画推进与窗口生命周期
+│   │   ├── layout.rs  # 跨平台面板几何、滚动裁剪、锚点定位、命中测试与单元测试
+│   │   ├── render.rs  # 5 层 Liquid Glass 面板、设备卡片、电量胶囊条与空态 D2D 渲染
+│   │   ├── icons.rs   # 15 类纯 Direct2D 矢量设备图标、充电闪电与刷新旋转图标绘制
+│   │   ├── inline_edit.rs# [Windows] 隐藏 EDIT 代理与 Liquid Glass 内联设备重命名输入框
+│   │   └── wndproc.rs # Win32 消息分发、滚轮滚动、手动刷新与左键卡片内联重命名触发
 │   ├── layout.rs      # 3 列紧凑几何布局、隐藏列收缩与垂直居中单元测试
 │   ├── metrics.rs     # 1 秒后台性能采样（网速/CPU/内存/显卡/硬盘）与格式化/聚合单元测试
 │   ├── wireless.rs    # WinRT/Win32 WiFi 与蓝牙状态开关、枚举与配对/配置文件控制
 │   ├── brightness.rs  # 多显示器异步独立亮度控制（DDC/CI 与内置屏背光为主，回退软件 Gamma 并退出恢复）
-│   ├── actions.rs     # 左键动作执行（任务管理器/Win+D/设置/自定义程序）与原生文件选择器
-│   ├── popup/         # 融合轮廓 Liquid Glass 右键级联菜单（WiFi/蓝牙/亮度/左键/数据/设置）
+│   ├── actions.rs     # 系统设置 URI 与外部程序启动辅助
+│   ├── popup/         # 融合轮廓 Liquid Glass 右键级联菜单（WiFi/蓝牙/亮度/数据/设置）
 │   │   ├── mod.rs     # MonitorPopup 公开控制器、内部状态与窗口创建/销毁管理
 │   │   ├── layout.rs  # 主次面板几何排布、滚动裁剪、命中测试与弹簧展开动画状态机
 │   │   ├── render.rs  # 主菜单与子菜单内容 Direct2D/DirectWrite 分层渲染及接缝微光处理
@@ -210,5 +225,5 @@ cargo check --workspace --tests --target x86_64-pc-windows-msvc
 - 所有 Win32 窗口消息常量（`WM_APP + N`）需在模块内明确命名与分段，避免宿主/菜单/子模块之间产生消息编号冲突：
   - `mediabar`：`WM_APP + 1` .. `WM_APP + 12`（当前已占用 `+1`..`+12`）
   - `tray`：`WM_APP + 20` .. `WM_APP + 39`（当前已占用 `+20`..`+30`）
-  - `monitorbar`：`WM_APP + 40` .. `WM_APP + 49`（当前已占用 `+40`..`+49`）
+  - `monitorbar`：`WM_APP + 40` .. `WM_APP + 55`（当前已占用 `+40`..`+50`）
   - `deskbox`：`WM_APP + 60` .. `WM_APP + 69`（当前已占用 `+60`..`+66`）

@@ -10,7 +10,7 @@ use wndproc::{
 };
 
 use super::brightness::{BrightnessHandle, BrightnessSnapshot};
-use super::config::{LeftClickAction, MetricItem, MonitorConfig};
+use super::config::{MetricItem, MonitorConfig};
 use super::wireless::{WirelessHandle, WirelessSnapshot};
 use crate::color::{Rgb, NEUTRAL_BACKDROP_FALLBACK};
 use crate::system::{active_taskbar_surface_style, visible_transient_overlay_rects};
@@ -37,7 +37,6 @@ const WM_MOUSELEAVE_MSG: u32 = 0x02A3;
 const PRIMARY_W_DIP: f32 = 154.0;
 const SUB_WIRELESS_W_DIP: f32 = 244.0;
 const SUB_BRIGHTNESS_W_DIP: f32 = 256.0;
-const SUB_CLICK_W_DIP: f32 = 206.0;
 const SUB_DISPLAY_W_DIP: f32 = 152.0;
 const SUB_SETTINGS_W_DIP: f32 = 172.0;
 const MAX_LIST_ROWS: usize = 6;
@@ -51,7 +50,6 @@ enum PrimaryItem {
     WiFi,
     Bluetooth,
     Brightness,
-    LeftClick,
     Display,
     Settings,
 }
@@ -62,7 +60,6 @@ impl PrimaryItem {
             PrimaryItem::WiFi => Some(SubmenuKind::WiFi),
             PrimaryItem::Bluetooth => Some(SubmenuKind::Bluetooth),
             PrimaryItem::Brightness => Some(SubmenuKind::Brightness),
-            PrimaryItem::LeftClick => Some(SubmenuKind::LeftClick),
             PrimaryItem::Display => Some(SubmenuKind::Display),
             PrimaryItem::Settings => Some(SubmenuKind::Settings),
         }
@@ -73,7 +70,6 @@ impl PrimaryItem {
             PrimaryItem::WiFi => "WiFi",
             PrimaryItem::Bluetooth => "蓝牙",
             PrimaryItem::Brightness => "亮度",
-            PrimaryItem::LeftClick => "左键",
             PrimaryItem::Display => "数据",
             PrimaryItem::Settings => "设置",
         }
@@ -85,7 +81,6 @@ enum SubmenuKind {
     WiFi,
     Bluetooth,
     Brightness,
-    LeftClick,
     Display,
     Settings,
 }
@@ -95,7 +90,6 @@ impl SubmenuKind {
         match self {
             SubmenuKind::WiFi | SubmenuKind::Bluetooth => SUB_WIRELESS_W_DIP,
             SubmenuKind::Brightness => SUB_BRIGHTNESS_W_DIP,
-            SubmenuKind::LeftClick => SUB_CLICK_W_DIP,
             SubmenuKind::Display => SUB_DISPLAY_W_DIP,
             SubmenuKind::Settings => SUB_SETTINGS_W_DIP,
         }
@@ -113,7 +107,6 @@ enum SubHoverTarget {
     BrightnessRow(usize),
     BrightnessSlider(usize),
     BrightnessMoreSettings,
-    LeftClickPreset(LeftClickAction),
     DisplayMetric(MetricItem),
     SettingLock,
     SettingReset,
