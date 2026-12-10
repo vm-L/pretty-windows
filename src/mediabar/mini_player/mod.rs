@@ -477,6 +477,7 @@ impl MiniPlayerPopup {
             let mut s = self.inner.try_borrow_mut().ok()?;
             s.dpi = dpi.max(96);
             s.anchor_rect = anchor_rect;
+            crate::ui::notify_interactive_anim_frame();
             s.light_glass = light_glass;
             s.backdrop_rgb = fallback_backdrop_rgb;
             s.auto_color = auto_color;

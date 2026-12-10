@@ -444,6 +444,7 @@ impl MonitorPopup {
     ) {
         let Some((win_x, win_y, win_w, win_h)) = (|| {
             let mut s = self.inner.try_borrow_mut().ok()?;
+            crate::ui::notify_interactive_anim_frame();
             s.dpi = dpi.max(96);
             s.light_glass = light_glass;
             s.backdrop_rgb = NEUTRAL_BACKDROP_FALLBACK;

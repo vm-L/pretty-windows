@@ -3,159 +3,26 @@ use super::super::layout::{animated_tray_card_rect, TrayMenuHover, TrayMenuItem,
 use crate::color::Rgb;
 use crate::deskbox::DeskBoxTrayAction;
 use crate::file_searcher::FileSearcherTrayAction;
-use crate::ui::glass::{create_dc_render_target, create_text_format, d2d_rect, danger_text_color, draw_divider, draw_geometry_rim, draw_glass_interior, draw_row_highlight, draw_text_in_rect, identity_matrix, measure_text_width, muted_text_color, primary_text_color};
-use crate::ui::{ease_out_cubic, ease_retract, popup_glass_recipe, rgb_luma, row_stagger_dy, window_master_alpha, GlassSurfaceStyle, PopupAnimPhase, RectF, PANEL_RADIUS_DIP};
+use crate::ui::glass::{
+    build_unified_menu_geometry, create_dc_render_target, create_text_format, d2d_rect,
+    danger_text_color, draw_divider, draw_geometry_rim, draw_glass_interior, draw_row_highlight,
+    draw_text_in_rect, draw_unified_shadows, identity_matrix, measure_text_width,
+    muted_text_color, primary_text_color,
+};
+use crate::ui::{
+    ease_out_cubic, ease_retract, popup_glass_recipe, rgb_luma, row_stagger_dy,
+    window_master_alpha, GlassSurfaceStyle, PopupAnimPhase, RectF,
+};
 use std::mem::ManuallyDrop;
-use windows::core::Interface;
+use windows::Foundation::Numerics::Matrix3x2;
 use windows::Win32::Foundation::{D2DERR_RECREATE_TARGET, RECT};
 use windows::Win32::Graphics::Direct2D::Common::{D2D1_COLOR_F, D2D1_GRADIENT_STOP, D2D_POINT_2F};
-use windows::Win32::Graphics::Direct2D::{ID2D1Geometry, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_COMBINE_MODE_UNION, D2D1_EXTEND_MODE_CLAMP, D2D1_GAMMA_2_2, D2D1_LAYER_OPTIONS_NONE, D2D1_LAYER_PARAMETERS, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_ROUNDED_RECT};
+use windows::Win32::Graphics::Direct2D::{
+    ID2D1Geometry, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_EXTEND_MODE_CLAMP, D2D1_GAMMA_2_2,
+    D2D1_LAYER_OPTIONS_NONE, D2D1_LAYER_PARAMETERS, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES,
+};
 
 impl TrayMenuInner {
-    fn build_fused_cards_geometry(
-        &self,
-        primary: RectF,
-        sub_opt: Option<RectF>,
-        eff_r: f32,
-    ) -> windows::core::Result<ID2D1Geometry> {
-        unsafe {
-            let rr_pri = D2D1_ROUNDED_RECT {
-                rect: d2d_rect(primary),
-                radiusX: eff_r,
-                radiusY: eff_r,
-            };
-            let g_pri: ID2D1Geometry = self
-                .d2d_factory
-                .CreateRoundedRectangleGeometry(&rr_pri)?
-                .cast()?;
-
-            let Some(sub) = sub_opt else {
-                return Ok(g_pri);
-            };
-
-            let sub_r = eff_r.min((sub.width() * 0.45).max(3.0));
-            let rr_sub = D2D1_ROUNDED_RECT {
-                rect: d2d_rect(sub),
-                radiusX: sub_r,
-                radiusY: sub_r,
-            };
-            let g_sub: ID2D1Geometry = self
-                .d2d_factory
-                .CreateRoundedRectangleGeometry(&rr_sub)?
-                .cast()?;
-
-            let combined = self.d2d_factory.CreatePathGeometry()?;
-            let sink = combined.Open()?;
-            g_pri.CombineWithGeometry(&g_sub, D2D1_COMBINE_MODE_UNION, None, 0.25, &sink)?;
-            sink.Close()?;
-            let combined_geo: ID2D1Geometry = combined.cast()?;
-
-            let seam_x = if self.sub_open_left {
-                primary.left
-            } else {
-                primary.right
-            };
-            let overlap_top = primary.top.max(sub.top);
-            let overlap_bot = primary.bottom.min(sub.bottom);
-            if overlap_bot <= overlap_top + 1.0 {
-                return Ok(combined_geo);
-            }
-
-            let left_lim = primary.left.min(sub.left);
-            let right_lim = primary.right.max(sub.right);
-            let bridge_half = eff_r.max(sub_r) + 1.0;
-            let bridge_rect = RectF::new(
-                (seam_x - bridge_half).max(left_lim),
-                overlap_top,
-                (seam_x + bridge_half).min(right_lim),
-                overlap_bot,
-            );
-            let g_bridge: ID2D1Geometry = self
-                .d2d_factory
-                .CreateRectangleGeometry(&d2d_rect(bridge_rect))?
-                .cast()?;
-            let fused = self.d2d_factory.CreatePathGeometry()?;
-            let sink2 = fused.Open()?;
-            combined_geo.CombineWithGeometry(
-                &g_bridge,
-                D2D1_COMBINE_MODE_UNION,
-                None,
-                0.25,
-                &sink2,
-            )?;
-            sink2.Close()?;
-            fused.cast()
-        }
-    }
-
-    unsafe fn draw_fused_shadows(
-        &self,
-        anim_primary: RectF,
-        anim_sub_opt: Option<RectF>,
-        eff_r: f32,
-        s: f32,
-    ) {
-        let max_w = self.win_w as f32;
-        let max_h = self.win_h as f32;
-        let shadow_layers = if self.light_glass {
-            [(7.5 * s, 0.022), (4.5 * s, 0.036), (2.0 * s, 0.058)]
-        } else {
-            [(7.5 * s, 0.035), (4.5 * s, 0.055), (2.0 * s, 0.09)]
-        };
-
-        for (expand, alpha) in shadow_layers {
-            let side_exp = expand * 0.55;
-            let top_exp = expand * 0.45;
-            let bot_exp = expand * 0.65;
-
-            let sh_pri = RectF::new(
-                if self.sub_open_left && anim_sub_opt.is_some() {
-                    anim_primary.left
-                } else {
-                    (anim_primary.left - side_exp).max(0.0)
-                },
-                (anim_primary.top - top_exp).max(0.0),
-                if !self.sub_open_left && anim_sub_opt.is_some() {
-                    anim_primary.right
-                } else {
-                    (anim_primary.right + side_exp).min(max_w)
-                },
-                (anim_primary.bottom + bot_exp).min(max_h),
-            );
-
-            let sh_sub = anim_sub_opt.map(|sr| {
-                RectF::new(
-                    if !self.sub_open_left {
-                        sr.left
-                    } else {
-                        (sr.left - side_exp).max(0.0)
-                    },
-                    (sr.top - top_exp).max(0.0),
-                    if self.sub_open_left {
-                        sr.right
-                    } else {
-                        (sr.right + side_exp).min(max_w)
-                    },
-                    (sr.bottom + bot_exp).min(max_h),
-                )
-            });
-
-            if let (Ok(geo), Ok(sh_brush)) = (
-                self.build_fused_cards_geometry(sh_pri, sh_sub, eff_r + side_exp * 0.45),
-                self.rt.CreateSolidColorBrush(
-                    &D2D1_COLOR_F {
-                        r: 0.0,
-                        g: 0.0,
-                        b: 0.0,
-                        a: alpha,
-                    },
-                    None,
-                ),
-            ) {
-                self.rt.FillGeometry(&geo, &sh_brush, None);
-            }
-        }
-    }
 
     fn recreate_render_target(&mut self) -> windows::core::Result<()> {
         self.backdrop_bmp = None;
@@ -212,7 +79,6 @@ impl TrayMenuInner {
             s,
         );
         let anim_sub_opt = self.current_animated_sub_rect(&layout, anim_primary, s);
-        let eff_r = (PANEL_RADIUS_DIP * s).min((anim_primary.height() * 0.45).max(4.0 * s));
 
         let union_bounds = match anim_sub_opt {
             Some(sr) => RectF::new(
@@ -254,10 +120,27 @@ impl TrayMenuInner {
             }));
 
             // 1. 3-pass ambient shadows behind fused card silhouette
-            self.draw_fused_shadows(anim_primary, anim_sub_opt, eff_r, s);
+            draw_unified_shadows(
+                &self.d2d_factory,
+                &self.rt,
+                anim_primary,
+                anim_sub_opt,
+                self.sub_open_left,
+                self.win_w,
+                self.win_h,
+                self.light_glass,
+                s,
+            );
 
             // 2. Clipped glass card interior & menu rows
-            if let Ok(clip_geo) = self.build_fused_cards_geometry(anim_primary, anim_sub_opt, eff_r) {
+            if let Ok(unified_geo) = build_unified_menu_geometry(
+                &self.d2d_factory,
+                anim_primary,
+                anim_sub_opt,
+                self.sub_open_left,
+                s,
+            ) {
+                let clip_geo: ID2D1Geometry = unified_geo.into();
                 let clip_geo_for_rim = clip_geo.clone();
                 let outer_params = D2D1_LAYER_PARAMETERS {
                     contentBounds: d2d_rect(union_bounds),
@@ -492,7 +375,8 @@ impl TrayMenuInner {
                 }
 
                 // 2b. Vertical feathered seam divider + submenu rows
-                if let Some(anim_sub) = anim_sub_opt {
+                if let (Some(kind), Some(anim_sub)) = (self.active_submenu, anim_sub_opt) {
+                    let target_sub = layout.sub_rect_for(kind);
                     let seam_x = if self.sub_open_left {
                         anim_primary.left
                     } else {
@@ -500,20 +384,32 @@ impl TrayMenuInner {
                     };
                     let seam_top = anim_primary.top.max(anim_sub.top) + 8.0 * s;
                     let seam_bottom = anim_primary.bottom.min(anim_sub.bottom) - 8.0 * s;
-                    let sub_alpha_in =
-                        ease_out_cubic(((self.sub_fade_elapsed - 0.006) / 0.078).clamp(0.0, 1.0));
-                    let sub_alpha = if self.anim_phase == PopupAnimPhase::Closing {
-                        sub_alpha_in * content_alpha
+                    let close_factor = if self.anim_phase == PopupAnimPhase::Closing {
+                        let r = ease_retract(self.close_progress);
+                        (1.0 - 0.35 * r).clamp(0.0, 1.0)
                     } else {
-                        sub_alpha_in
+                        1.0
                     };
+                    // Initial bud: render text directly without fade/slide so opening stays crisp;
+                    // Switching between submenus: match MonitorBar's exact morphing cross-fade & vertical tracking.
+                    let (fade_in, dy_cur) = match self.sub_anim {
+                        Some(sa) if sa.is_budding => (1.0, 0.0),
+                        Some(sa) => {
+                            let a =
+                                ease_out_cubic(((sa.fade_elapsed - 0.010) / 0.070).clamp(0.0, 1.0));
+                            let dy = (anim_sub.top - target_sub.top) * 0.22;
+                            (a, dy)
+                        }
+                        None => (1.0, (anim_sub.top - target_sub.top) * 0.45),
+                    };
+                    let sub_alpha = fade_in * close_factor;
                     if seam_bottom > seam_top + 4.0 * s {
                         let (sr, sg, sb, base_a) = if self.light_glass {
                             (0.0, 0.0, 0.0, 0.075)
                         } else {
                             (1.0, 1.0, 1.0, 0.10)
                         };
-                        let peak_a = base_a * sub_alpha.max(0.15);
+                        let peak_a = base_a * close_factor;
                         let seam_stops = [
                             D2D1_GRADIENT_STOP {
                                 position: 0.0,
@@ -588,23 +484,25 @@ impl TrayMenuInner {
                     }
 
                     if sub_alpha > 0.005 {
-                        let slide_t = ease_out_cubic((self.sub_fade_elapsed / 0.105).clamp(0.0, 1.0));
-                        let slide_dx = if self.sub_open_left {
-                            10.0 * s * (1.0 - slide_t)
-                        } else {
-                            -10.0 * s * (1.0 - slide_t)
-                        };
-                        let sub_layer_params = D2D1_LAYER_PARAMETERS {
-                            contentBounds: d2d_rect(anim_sub),
-                            geometricMask: ManuallyDrop::new(None),
-                            maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
-                            maskTransform: identity_matrix(),
-                            opacity: sub_alpha,
-                            opacityBrush: ManuallyDrop::new(None),
-                            layerOptions: D2D1_LAYER_OPTIONS_NONE,
-                        };
-                        self.rt.PushLayer(&sub_layer_params, &self.content_layer);
-
+                        let need_sub_layer = sub_alpha < 0.999;
+                        if need_sub_layer {
+                            let sub_layer_params = D2D1_LAYER_PARAMETERS {
+                                contentBounds: d2d_rect(anim_sub),
+                                geometricMask: ManuallyDrop::new(None),
+                                maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                                maskTransform: identity_matrix(),
+                                opacity: sub_alpha,
+                                opacityBrush: ManuallyDrop::new(None),
+                                layerOptions: D2D1_LAYER_OPTIONS_NONE,
+                            };
+                            self.rt.PushLayer(&sub_layer_params, &self.content_layer);
+                            let _ = ManuallyDrop::into_inner(sub_layer_params.geometricMask);
+                            let _ = ManuallyDrop::into_inner(sub_layer_params.opacityBrush);
+                        }
+                        self.rt.PushAxisAlignedClip(
+                            &d2d_rect(anim_sub),
+                            D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                        );
                         let sub_dy = if self.anim_phase == PopupAnimPhase::Closing {
                             if self.open_down {
                                 -close_dy
@@ -612,17 +510,23 @@ impl TrayMenuInner {
                                 close_dy
                             }
                         } else {
-                            0.0
+                            dy_cur
                         };
+                        if sub_dy.abs() > 0.05 {
+                            self.rt.SetTransform(&Matrix3x2 {
+                                M11: 1.0,
+                                M12: 0.0,
+                                M21: 0.0,
+                                M22: 1.0,
+                                M31: 0.0,
+                                M32: sub_dy,
+                            });
+                        }
 
-                        match self.active_submenu {
-                            Some(TraySubmenuKind::DeskBox) => {
+                        match kind {
+                            TraySubmenuKind::DeskBox => {
                                 let db_rows = layout.sub_deskbox_rows();
-                                for (idx, (action, mut rect)) in db_rows.into_iter().enumerate() {
-                                    rect.left += slide_dx;
-                                    rect.right += slide_dx;
-                                    rect.top += sub_dy;
-                                    rect.bottom += sub_dy;
+                                for (idx, (action, rect)) in db_rows.into_iter().enumerate() {
 
                                     let hovered =
                                         self.hover == Some(TrayMenuHover::SubDeskBox(action));
@@ -696,7 +600,7 @@ impl TrayMenuInner {
                                     }
                                 }
                             }
-                            Some(TraySubmenuKind::FileSearcher) => {
+                            TraySubmenuKind::FileSearcher => {
                                 let hint_fmt = create_text_format(
                                     &self.dwrite_factory,
                                     11.0 * s,
@@ -706,11 +610,7 @@ impl TrayMenuInner {
                                 )
                                 .ok();
                                 let fs_rows = layout.sub_filesearcher_rows();
-                                for (idx, (action, mut rect)) in fs_rows.into_iter().enumerate() {
-                                    rect.left += slide_dx;
-                                    rect.right += slide_dx;
-                                    rect.top += sub_dy;
-                                    rect.bottom += sub_dy;
+                                for (idx, (action, rect)) in fs_rows.into_iter().enumerate() {
 
                                     let hovered =
                                         self.hover == Some(TrayMenuHover::SubFileSearcher(action));
@@ -800,12 +700,8 @@ impl TrayMenuInner {
                                     }
                                 }
                             }
-                            Some(TraySubmenuKind::TaskbarStyle) => {
-                                for (style, mut rect) in layout.sub_rows() {
-                                    rect.left += slide_dx;
-                                    rect.right += slide_dx;
-                                    rect.top += sub_dy;
-                                    rect.bottom += sub_dy;
+                            TraySubmenuKind::TaskbarStyle => {
+                                for (style, rect) in layout.sub_rows() {
 
                                     let hovered =
                                         self.hover == Some(TrayMenuHover::SubTaskbarStyle(style));
@@ -853,10 +749,15 @@ impl TrayMenuInner {
                                     );
                                 }
                             }
-                            None => {}
                         }
 
-                        self.rt.PopLayer();
+                        if sub_dy.abs() > 0.05 {
+                            self.rt.SetTransform(&identity_matrix());
+                        }
+                        self.rt.PopAxisAlignedClip();
+                        if need_sub_layer {
+                            self.rt.PopLayer();
+                        }
                     }
                 }
 

@@ -56,20 +56,41 @@ pub const SUB_WIDTH_DAMPING: f32 = 46.0;
 #[cfg_attr(not(windows), allow(dead_code))]
 pub const POPUP_REOPEN_DEBOUNCE_MS: u64 = 240;
 
+struct SharedFlowClock {
+    phase_s: f64,
+    last_instant: std::time::Instant,
+}
+
 static UI_ANIM_EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
-static FLOW_PHASE_EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+static FLOW_PHASE_CLOCK: std::sync::OnceLock<std::sync::Mutex<SharedFlowClock>> =
+    std::sync::OnceLock::new();
 static LAST_INTERACTIVE_ANIM_MS: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 
-/// Returns the process-wide monotonic liquid-silk phase (seconds since first query),
-/// keeping every DeskBox strictly phase-locked regardless of creation time or animation cadence.
+/// Returns the process-wide monotonic liquid-silk phase (seconds), keeping every DeskBox
+/// strictly phase-locked while pausing cleanly during interactive animations so resuming
+/// background flow never snaps all boxes forward in a single frame.
 #[cfg_attr(not(windows), allow(dead_code))]
 #[inline]
 pub fn shared_liquid_flow_phase() -> f64 {
-    FLOW_PHASE_EPOCH
-        .get_or_init(std::time::Instant::now)
-        .elapsed()
-        .as_secs_f64()
+    let mutex = FLOW_PHASE_CLOCK.get_or_init(|| {
+        std::sync::Mutex::new(SharedFlowClock {
+            phase_s: 0.0,
+            last_instant: std::time::Instant::now(),
+        })
+    });
+    let Ok(mut clock) = mutex.lock() else {
+        return 0.0;
+    };
+    let now = std::time::Instant::now();
+    if is_interactive_anim_active(160) {
+        clock.last_instant = now;
+        return clock.phase_s;
+    }
+    let dt = now.duration_since(clock.last_instant).as_secs_f64().min(0.045);
+    clock.last_instant = now;
+    clock.phase_s += dt;
+    clock.phase_s
 }
 
 /// Records that a high-priority interactive UI animation (popup spring, submenu morph, box collapse/scroll)

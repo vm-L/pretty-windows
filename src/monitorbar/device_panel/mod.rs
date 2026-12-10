@@ -386,55 +386,63 @@ impl DevicePanelPopup {
     }
 
     pub fn show_above(&self, anchor: RECT, dpi: u32, light_glass: bool) {
-        let Ok(mut state) = self.inner.try_borrow_mut() else {
+        let Some((win_x, win_y, win_w, win_h)) = (|| {
+            let mut state = self.inner.try_borrow_mut().ok()?;
+            crate::ui::notify_interactive_anim_frame();
+            state.dpi = dpi.max(96);
+            state.cancel_inline_rename();
+            state.anchor_rect = anchor;
+            state.light_glass = light_glass;
+            state.devices_snap = state.devices.snapshot();
+            state.scroll_offset = 0;
+            state.wheel_accum = 0;
+            state.hover = DevicePanelHitZone::None;
+            state.tracking_leave = false;
+            state.halo_colors_ready = false;
+            state.last_silk_tick = None;
+            state.last_color_tick = Instant::now();
+            state.last_flow_tick = Instant::now();
+            state.flow_phase = shared_liquid_flow_phase();
+
+            let layout = state.current_layout();
+            state.recompute_window_rect(layout.win_w, layout.win_h);
+            state.capture_backdrop();
+
+            state.anim_phase = PopupAnimPhase::Opening;
+            state.open_spring = Spring1D::new(0.14, 2.8);
+            state.open_elapsed = 0.0;
+            state.close_progress = 0.0;
+            state.close_started_at = None;
+
+            // Notify background worker that panel is open (triggers immediate async refresh + 1s post-refresh poll).
+            state.devices.set_panel_open(true);
+            if !state.devices_snap.initialized {
+                state.devices_snap.scanning = true;
+            }
+
+            let _ = state.render();
+            Some((state.win_x, state.win_y, state.win_w, state.win_h))
+        })() else {
             return;
         };
-        state.dpi = dpi.max(96);
-        state.cancel_inline_rename();
-        state.anchor_rect = anchor;
-        state.light_glass = light_glass;
-        state.devices_snap = state.devices.snapshot();
-        state.scroll_offset = 0;
-        state.wheel_accum = 0;
-        state.hover = DevicePanelHitZone::None;
-        state.tracking_leave = false;
-        state.halo_colors_ready = false;
-        state.last_silk_tick = None;
-        state.last_color_tick = Instant::now();
-        state.last_flow_tick = Instant::now();
-        state.flow_phase = shared_liquid_flow_phase();
-
-        let layout = state.current_layout();
-        state.recompute_window_rect(layout.win_w, layout.win_h);
-        state.capture_backdrop();
-
-        state.anim_phase = PopupAnimPhase::Opening;
-        state.open_spring = Spring1D::new(0.14, 2.8);
-        state.open_elapsed = 0.0;
-        state.close_progress = 0.0;
-        state.close_started_at = None;
-
-        // Notify background worker that panel is open (triggers immediate async refresh + 1s post-refresh poll).
-        state.devices.set_panel_open(true);
-        if !state.devices_snap.initialized {
-            state.devices_snap.scanning = true;
-        }
-
-        let _ = state.render();
-        state.sync_timer_rate();
 
         unsafe {
             let _ = SetWindowPos(
                 self.hwnd,
                 HWND_TOPMOST,
-                state.win_x,
-                state.win_y,
-                state.win_w,
-                state.win_h,
+                win_x,
+                win_y,
+                win_w,
+                win_h,
                 SWP_NOACTIVATE,
             );
             let _ = ShowWindow(self.hwnd, SW_SHOW);
             let _ = SetForegroundWindow(self.hwnd);
+        }
+        if let Ok(mut state) = self.inner.try_borrow_mut() {
+            state.last_flow_tick = Instant::now();
+            state.last_color_tick = state.last_flow_tick;
+            state.sync_timer_rate();
         }
     }
 }

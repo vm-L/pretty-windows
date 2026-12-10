@@ -448,7 +448,10 @@ mod win {
                 self.maintain_all_boxes_zorder();
             }
 
-            if self.surface_style == GlassSurfaceStyle::LiquidGlass {
+            if self.surface_style == GlassSurfaceStyle::LiquidGlass
+                && !popup_anim_busy
+                && !any_box_animating
+            {
                 for b in &mut self.boxes {
                     b.tick_flow();
                 }

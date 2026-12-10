@@ -13,7 +13,7 @@ use crate::deskbox::BoxViewMode;
 use crate::system::{resolve_unified_accent, visible_transient_overlay_rects};
 use crate::taskbar::TaskbarStyle;
 use crate::ui::glass::{capture_blurred_desktop_backdrop_excluding, create_dc_render_target, create_round_cap_stroke, create_text_format, update_silk_bitmap, LayeredSurface, PopupNoiseCache};
-use crate::ui::{compute_halo_pair, ease_retract, popup_glass_recipe, GlassSurfaceStyle, PopupAnimPhase, RectF, Spring1D, CLOSE_ANIM_DUR_S, OPEN_SPRING_DAMPING, OPEN_SPRING_STIFFNESS, POPUP_ANIM_INTERVAL_MS, POPUP_FLOW_INTERVAL_MS, POPUP_REOPEN_DEBOUNCE_MS, SILK_H, SILK_W, SUB_WIDTH_DAMPING, SUB_WIDTH_STIFFNESS};
+use crate::ui::{animated_closing_sub_rect, clamp_sub_spring_rect, compute_halo_pair, ease_retract, popup_glass_recipe, sub_bud_start_rect, GlassSurfaceStyle, PopupAnimPhase, RectF, Spring1D, CLOSE_ANIM_DUR_S, OPEN_SPRING_DAMPING, OPEN_SPRING_STIFFNESS, PANEL_RADIUS_DIP, POPUP_ANIM_INTERVAL_MS, POPUP_FLOW_INTERVAL_MS, POPUP_REOPEN_DEBOUNCE_MS, SHADOW_PAD_DIP, SILK_H, SILK_W, STEP_MENISCUS_DIP, SUB_WIDTH_DAMPING, SUB_WIDTH_STIFFNESS};
 use std::cell::RefCell;
 use std::mem::size_of;
 use std::rc::Rc;
@@ -53,6 +53,17 @@ const WM_MOUSELEAVE_MSG: u32 = 0x02A3;
 const TRAY_MENU_CLASS_NAME: PCWSTR = w!("PrettyWindowsTrayMenuWnd");
 const TIMER_MENU_FLOW_ID: usize = 1;
 const SHELL_DEACTIVATE_GRACE_MS: u64 = 220;
+const SUB_VERT_STIFFNESS: f32 = 860.0;
+const SUB_VERT_DAMPING: f32 = 44.5;
+
+#[derive(Clone, Copy)]
+struct SubSpringState {
+    top: Spring1D,
+    bottom: Spring1D,
+    width: Spring1D,
+    fade_elapsed: f32,
+    is_budding: bool,
+}
 
 struct InitHwndGuard(Option<HWND>);
 
@@ -104,8 +115,7 @@ struct TrayMenuInner {
     sub_open_left: bool,
     open_down: bool,
     active_submenu: Option<TraySubmenuKind>,
-    sub_width_spring: Spring1D,
-    sub_fade_elapsed: f32,
+    sub_anim: Option<SubSpringState>,
     silk_buf: Vec<u8>,
     flow_phase: f64,
     halo_colors: [(f32, f32, f32); 2],
@@ -204,8 +214,7 @@ impl TrayMenu {
                 sub_open_left: false,
                 open_down: false,
                 active_submenu: None,
-                sub_width_spring: Spring1D::still(0.0),
-                sub_fade_elapsed: 0.0,
+                sub_anim: None,
                 silk_buf: vec![0u8; (SILK_W * SILK_H * 4) as usize],
                 flow_phase: 0.0,
                 halo_colors: [(0.76, 0.76, 0.78); 2],
@@ -360,6 +369,7 @@ impl TrayMenu {
     ) {
         let Some((host_hwnd, capture_rect, win_x, win_y, win_w, win_h)) = (|| {
             let mut s = self.inner.try_borrow_mut().ok()?;
+            crate::ui::notify_interactive_anim_frame();
             s.dpi = dpi.max(96);
             s.light_glass = light_glass;
             s.backdrop_rgb = NEUTRAL_BACKDROP_FALLBACK;
@@ -371,8 +381,7 @@ impl TrayMenu {
             s.autostart = autostart;
             s.hover = None;
             s.active_submenu = None;
-            s.sub_width_spring = Spring1D::still(0.0);
-            s.sub_fade_elapsed = 0.0;
+            s.sub_anim = None;
 
             let mon = unsafe { MonitorFromPoint(anchor_pt, MONITOR_DEFAULTTONEAREST) };
             let mut mi = MONITORINFO {
@@ -572,19 +581,12 @@ impl TrayMenuInner {
         self.showing_guard = false;
         self.shell_focus_reclaims = 0;
         self.active_submenu = None;
-        self.sub_width_spring = Spring1D::still(0.0);
-        self.sub_fade_elapsed = 0.0;
+        self.sub_anim = None;
         self.hover = None;
     }
 
     fn submenu_animating(&self) -> bool {
-        let Some(kind) = self.active_submenu else {
-            return false;
-        };
-        let target_w = self.current_layout().sub_rect_for(kind).width();
-        let s = (self.dpi.max(96) as f32) / 96.0;
-        !self.sub_width_spring.is_settled(target_w, 0.35 * s, 4.0 * s)
-            || self.sub_fade_elapsed < 0.14
+        self.sub_anim.is_some()
     }
 
     pub(super) fn sync_timer_rate(&mut self) {
@@ -628,12 +630,65 @@ impl TrayMenuInner {
         if self.active_submenu == Some(kind) || self.anim_phase == PopupAnimPhase::Closing {
             return false;
         }
-        let s = (self.dpi.max(96) as f32) / 96.0;
-        if self.active_submenu.is_none() {
-            self.sub_width_spring = Spring1D::new(0.0, 260.0 * s);
-        }
+        let layout = self.current_layout();
+        let s = layout.scale;
+        let anim_primary = animated_tray_card_rect(
+            layout.primary_rect,
+            self.win_h as f32,
+            self.anim_phase,
+            self.open_spring.pos,
+            self.close_progress,
+            self.open_down,
+            s,
+        );
+        let prev_anim_sub = self.current_animated_sub_rect(&layout, anim_primary, s);
+        let prev_sub = self.active_submenu;
         self.active_submenu = Some(kind);
-        self.sub_fade_elapsed = 0.0;
+
+        let target_sub = layout.sub_rect_for(kind);
+        let seam_x = if self.sub_open_left {
+            layout.primary_rect.left
+        } else {
+            layout.primary_rect.right
+        };
+        self.sub_anim = match (prev_sub, self.sub_anim) {
+            (Some(_), Some(mut existing)) => {
+                if let Some(prev_rect) = prev_anim_sub {
+                    existing.top.pos = prev_rect.top;
+                    existing.bottom.pos = prev_rect.bottom;
+                    existing.width.pos = prev_rect.width();
+                }
+                existing.fade_elapsed = 0.0;
+                existing.is_budding = false;
+                Some(existing)
+            }
+            (Some(pkind), None) => {
+                let old_rect = prev_anim_sub.unwrap_or_else(|| layout.sub_rect_for(pkind));
+                Some(SubSpringState {
+                    top: Spring1D::still(old_rect.top),
+                    bottom: Spring1D::still(old_rect.bottom),
+                    width: Spring1D::still(old_rect.width()),
+                    fade_elapsed: 0.0,
+                    is_budding: false,
+                })
+            }
+            (None, _) => {
+                let row = match kind {
+                    TraySubmenuKind::DeskBox => layout.deskbox_rect,
+                    TraySubmenuKind::FileSearcher => layout.filesearcher_rect,
+                    TraySubmenuKind::TaskbarStyle => layout.taskbar_style_rect,
+                };
+                let bud = sub_bud_start_rect(target_sub, row, seam_x, self.sub_open_left, s);
+                Some(SubSpringState {
+                    top: Spring1D::new(bud.top, (target_sub.top - bud.top) * 2.2),
+                    bottom: Spring1D::new(bud.bottom, (target_sub.bottom - bud.bottom) * 2.2),
+                    width: Spring1D::new(bud.width(), target_sub.width() * 2.6),
+                    fade_elapsed: 0.0,
+                    is_budding: true,
+                })
+            }
+        };
+
         self.sync_timer_rate();
         true
     }
@@ -643,8 +698,7 @@ impl TrayMenuInner {
             return false;
         }
         self.active_submenu = None;
-        self.sub_width_spring = Spring1D::still(0.0);
-        self.sub_fade_elapsed = 0.0;
+        self.sub_anim = None;
         self.sync_timer_rate();
         true
     }
@@ -674,13 +728,7 @@ impl TrayMenuInner {
     }
 
     pub(super) fn advance_animations(&mut self, dt: f32) -> bool {
-        if let Some(kind) = self.active_submenu {
-            let target_w = self.current_layout().sub_rect_for(kind).width();
-            self.sub_fade_elapsed += dt;
-            self.sub_width_spring
-                .step(target_w, SUB_WIDTH_STIFFNESS, SUB_WIDTH_DAMPING, dt);
-        }
-
+        let mut closing_done = false;
         match self.anim_phase {
             PopupAnimPhase::Opening => {
                 self.open_elapsed += dt;
@@ -692,14 +740,43 @@ impl TrayMenuInner {
                     self.open_spring = Spring1D::still(1.0);
                     self.anim_phase = PopupAnimPhase::Open;
                 }
-                false
             }
-            PopupAnimPhase::Open => false,
+            PopupAnimPhase::Open => {}
             PopupAnimPhase::Closing => {
                 self.close_progress = (self.close_progress + dt / CLOSE_ANIM_DUR_S).min(1.0);
-                self.close_progress >= 1.0
+                closing_done = self.close_progress >= 1.0;
             }
         }
+        if closing_done {
+            return true;
+        }
+
+        if let (Some(kind), Some(mut sa)) = (self.active_submenu, self.sub_anim) {
+            let layout = self.current_layout();
+            let target_sub = layout.sub_rect_for(kind);
+            let s = layout.scale;
+            sa.top
+                .step(target_sub.top, SUB_VERT_STIFFNESS, SUB_VERT_DAMPING, dt);
+            sa.bottom
+                .step(target_sub.bottom, SUB_VERT_STIFFNESS, SUB_VERT_DAMPING, dt);
+            sa.width.step(
+                target_sub.width(),
+                SUB_WIDTH_STIFFNESS,
+                SUB_WIDTH_DAMPING,
+                dt,
+            );
+            sa.fade_elapsed = (sa.fade_elapsed + dt).min(1.0);
+
+            let settled = sa.top.is_settled(target_sub.top, 0.35 * s, 3.0 * s)
+                && sa.bottom.is_settled(target_sub.bottom, 0.35 * s, 3.0 * s)
+                && sa.width.is_settled(target_sub.width(), 0.35 * s, 3.0 * s)
+                && (sa.is_budding || sa.fade_elapsed >= 0.11);
+            self.sub_anim = if settled { None } else { Some(sa) };
+        } else {
+            self.sub_anim = None;
+        }
+
+        false
     }
 
     pub(super) fn ensure_title_format(&mut self, s: f32) -> windows::core::Result<IDWriteTextFormat> {
@@ -763,36 +840,70 @@ impl TrayMenuInner {
         }
     }
 
-    pub(super) fn current_animated_sub_rect(&self, layout: &TrayMenuLayout, anim_primary: RectF, s: f32) -> Option<RectF> {
+    pub(super) fn current_animated_sub_rect(
+        &self,
+        layout: &TrayMenuLayout,
+        anim_primary: RectF,
+        s: f32,
+    ) -> Option<RectF> {
         let kind = self.active_submenu?;
         let target_sub = layout.sub_rect_for(kind);
-        let v_sub = animated_tray_card_rect(
-            target_sub,
-            self.win_h as f32,
-            self.anim_phase,
-            self.open_spring.pos,
-            self.close_progress,
-            self.open_down,
-            s,
-        );
-        let retract = if self.anim_phase == PopupAnimPhase::Closing {
-            1.0 - 0.16 * ease_retract(self.close_progress)
-        } else {
-            1.0
-        };
-        let cur_w = (self.sub_width_spring.pos * retract)
-            .clamp(24.0 * s, target_sub.width() + 8.0 * s);
         let seam_x = if self.sub_open_left {
             anim_primary.left
         } else {
             anim_primary.right
         };
-        let (left, right) = if self.sub_open_left {
-            ((seam_x - cur_w).max(4.0 * s), seam_x)
-        } else {
-            (seam_x, (seam_x + cur_w).min((self.win_w as f32) - 4.0 * s))
+        let bottom_limit = ((self.win_h as f32) - SHADOW_PAD_DIP * s)
+            .max(target_sub.bottom)
+            .max(layout.primary_rect.bottom);
+        let base_sub = match self.sub_anim {
+            Some(sa) => clamp_sub_spring_rect(
+                sa.top.pos,
+                sa.bottom.pos,
+                sa.width.pos,
+                target_sub,
+                seam_x,
+                bottom_limit,
+                self.win_w as f32,
+                self.sub_open_left,
+                s,
+            ),
+            None => target_sub,
         };
-        Some(RectF::new(left, v_sub.top, right, v_sub.bottom))
+
+        if self.anim_phase == PopupAnimPhase::Closing {
+            if self.open_down {
+                let r = ease_retract(self.close_progress);
+                let min_w = ((STEP_MENISCUS_DIP + PANEL_RADIUS_DIP + 10.0).max(40.0) * s)
+                    .min(base_sub.width());
+                let cur_w = (base_sub.width() * (1.0 - 0.22 * r)).max(min_w);
+                let lift = 12.0 * s * r;
+                let cur_top = (base_sub.top - lift)
+                    .max(anim_primary.top)
+                    .max(4.0 * s);
+                let min_h = (42.0 * s).min(base_sub.height());
+                let cur_h = (base_sub.height() * (1.0 - 0.20 * r)).max(min_h);
+                let cur_bot = (cur_top + cur_h).min(bottom_limit);
+                let rect = if self.sub_open_left {
+                    RectF::new(seam_x - cur_w, cur_top, seam_x, cur_bot)
+                } else {
+                    RectF::new(seam_x, cur_top, seam_x + cur_w, cur_bot)
+                };
+                Some(rect)
+            } else {
+                Some(animated_closing_sub_rect(
+                    base_sub,
+                    anim_primary,
+                    seam_x,
+                    bottom_limit,
+                    self.sub_open_left,
+                    self.close_progress,
+                    s,
+                ))
+            }
+        } else {
+            Some(base_sub)
+        }
     }
 
 }

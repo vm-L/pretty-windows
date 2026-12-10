@@ -75,35 +75,39 @@ impl BoxInner {
             && recipe.silk_alpha > 0.002
             && (allow_silk_regen || self.silk_bmp.is_none())
         {
-            self.flow_phase = crate::ui::shared_liquid_flow_phase();
-            let prev_bmp_ptr = self
-                .silk_bmp
-                .as_ref()
-                .map(|b| windows::core::Interface::as_raw(b) as usize);
-            let force_silk = self.silk_bmp.is_none();
-            let silk_w_px = layout.card_rect.width().round().max(1.0) as i32;
-            let silk_h_px = full_card_h.round().max(1.0) as i32;
-            update_silk_bitmap(
-                &self.rt,
-                &mut self.silk_bmp,
-                &mut self.silk_buf,
-                &mut self.last_silk_tick,
-                force_silk,
-                silk_w_px,
-                silk_h_px,
-                0.0,
-                glass_ref_h,
-                s,
-                self.flow_phase,
-                &self.halo_colors,
-                self.light_glass,
-            );
-            let next_bmp_ptr = self
-                .silk_bmp
-                .as_ref()
-                .map(|b| windows::core::Interface::as_raw(b) as usize);
-            if next_bmp_ptr != prev_bmp_ptr {
-                self.silk_brush = None;
+            let next_phase = crate::ui::shared_liquid_flow_phase();
+            let phase_moved = (next_phase - self.flow_phase).abs() > 1e-6;
+            self.flow_phase = next_phase;
+            let force_silk = self.silk_bmp.is_none() || self.last_silk_tick.is_none();
+            if force_silk || phase_moved {
+                let prev_bmp_ptr = self
+                    .silk_bmp
+                    .as_ref()
+                    .map(|b| windows::core::Interface::as_raw(b) as usize);
+                let silk_w_px = layout.card_rect.width().round().max(1.0) as i32;
+                let silk_h_px = full_card_h.round().max(1.0) as i32;
+                update_silk_bitmap(
+                    &self.rt,
+                    &mut self.silk_bmp,
+                    &mut self.silk_buf,
+                    &mut self.last_silk_tick,
+                    force_silk,
+                    silk_w_px,
+                    silk_h_px,
+                    0.0,
+                    glass_ref_h,
+                    s,
+                    self.flow_phase,
+                    &self.halo_colors,
+                    self.light_glass,
+                );
+                let next_bmp_ptr = self
+                    .silk_bmp
+                    .as_ref()
+                    .map(|b| windows::core::Interface::as_raw(b) as usize);
+                if next_bmp_ptr != prev_bmp_ptr {
+                    self.silk_brush = None;
+                }
             }
         }
 

@@ -87,7 +87,7 @@ const COLLAPSE_EXPAND_STIFFNESS: f32 = 780.0;
 const COLLAPSE_EXPAND_DAMPING: f32 = 54.0;
 const COLLAPSE_RETRACT_STIFFNESS: f32 = 540.0;
 const COLLAPSE_RETRACT_DAMPING: f32 = 45.5;
-const EDGE_ANIM_DUR_S: f32 = 0.115;
+const EDGE_ANIM_DUR_S: f32 = 0.165;
 
 const BOX_CLASS_NAME: PCWSTR = w!("PrettyWindowsDeskBoxWnd");
 const BLUR_CLASS_NAME: PCWSTR = w!("PrettyWindowsDeskBoxBlurWnd");
@@ -686,7 +686,6 @@ impl BoxWnd {
                     st.last_silk_tick = None;
                     st.clear_anim_body_cache();
                 }
-                st.flow_phase = crate::ui::shared_liquid_flow_phase();
                 // Render at the steady ~30 FPS flow timer cadence (matching Taskbar & popups),
                 // skipping tucked edge tabs (which do not draw silk) and boxes already driven by
                 // interactive animations (which regenerate silk inline on their 8ms timer).

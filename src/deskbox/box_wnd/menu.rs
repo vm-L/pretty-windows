@@ -639,6 +639,7 @@ impl BoxContextMenu {
         let occluders = visible_transient_overlay_rects(capture_rect);
 
         if let Ok(mut st) = self.inner.try_borrow_mut() {
+            crate::ui::notify_interactive_anim_frame();
             st.target_box_hwnd = target_box_hwnd;
             st.menu_kind = menu_kind;
             st.hover_mode = hover_mode;
@@ -681,7 +682,6 @@ impl BoxContextMenu {
             st.close_progress = 0.0;
 
             let _ = st.render();
-            st.sync_timer_rate();
         }
 
         unsafe {
@@ -703,6 +703,11 @@ impl BoxContextMenu {
             } else {
                 let _ = SetForegroundWindow(self.hwnd);
             }
+        }
+        if let Ok(mut st) = self.inner.try_borrow_mut() {
+            st.last_flow_tick = Instant::now();
+            st.last_color_tick = st.last_flow_tick;
+            st.sync_timer_rate();
         }
     }
 }

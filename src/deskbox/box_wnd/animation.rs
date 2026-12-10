@@ -5,6 +5,7 @@ use super::{
     COLLAPSE_EXPAND_STIFFNESS, COLLAPSE_RETRACT_DAMPING, COLLAPSE_RETRACT_STIFFNESS,
     EDGE_ANIM_DUR_S, TIMER_BOX_ANIM_ID, TIMER_HOVER_COLLAPSE_ID,
 };
+use super::zorder::{backdrop_blur_params, update_rounded_visual_clip};
 use crate::color::NEUTRAL_BACKDROP_FALLBACK;
 use crate::deskbox::desktop::monitor_info_for_window;
 use crate::deskbox::layout::{
@@ -15,13 +16,16 @@ use crate::deskbox::snap::{
     compute_edge_drawer_window_bounds, detect_dock_edge, resolve_elastic_auto_fit_resize, BoxRectPx,
 };
 use crate::system::resolve_unified_accent;
-use crate::ui::{compute_halo_pair, ease_out_cubic, Spring1D, SHADOW_PAD_DIP};
+use crate::ui::{compute_halo_pair, ease_out_cubic, Spring1D, PANEL_RADIUS_DIP, SHADOW_PAD_DIP};
 use std::time::Instant;
+use windows::Foundation::Numerics::Vector2;
 use windows::Win32::Foundation::POINT;
 use windows::Win32::Graphics::Gdi::ScreenToClient;
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetCursorPos, KillTimer, SetTimer, SetWindowPos, SWP_NOACTIVATE, SWP_NOOWNERZORDER,
-    SWP_NOSENDCHANGING, SWP_NOSIZE, SWP_NOZORDER,
+    BeginDeferWindowPos, DeferWindowPos, EndDeferWindowPos, GetCursorPos, GetWindow,
+    GetWindowLongPtrW, IsWindowVisible, KillTimer, SetTimer, SetWindowPos, GWL_EXSTYLE,
+    GW_HWNDNEXT, SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_NOSENDCHANGING, SWP_NOSIZE, SWP_NOZORDER,
+    WS_EX_TOPMOST,
 };
 
 impl BoxInner {
@@ -37,6 +41,7 @@ impl BoxInner {
     }
 
     pub(super) fn start_anim_timer(&mut self) {
+        crate::ui::notify_interactive_anim_frame();
         self.last_anim_tick = Instant::now();
         if !self.hwnd.is_invalid() {
             if self.high_res_timer.is_none() {
@@ -213,6 +218,11 @@ impl BoxInner {
         self.sync_header_opacity_target();
         if render_now {
             let _ = self.render();
+            // Reset spring clock AFTER frame-0 render (which may bake `anim_body_brush`)
+            // so tick 1 gets a clean small `dt` without jumping over bake time.
+            if self.collapse_animating {
+                self.last_anim_tick = Instant::now();
+            }
         }
         true
     }
@@ -346,6 +356,9 @@ impl BoxInner {
         self.sync_desktop_zorder(true);
         self.persist_to_host();
         let _ = self.render();
+        if self.collapse_animating {
+            self.last_anim_tick = Instant::now();
+        }
     }
 
     pub(super) fn apply_edge_drawer_bounds(&mut self, slide_t: f32) {
@@ -368,6 +381,79 @@ impl BoxInner {
         self.win_y = wy;
         self.win_w = ww;
         self.win_h = wh;
+
+        // Fast atomic move: batch foreground layered window + live Composition blur window into
+        // one `DeferWindowPos` commit whenever the blur layer is already initialized and positioned
+        // directly behind `self.hwnd`, eliminating 1-frame DWM blur lag during slide-out.
+        let s = (self.dpi.max(96) as f32) / 96.0;
+        let pad = (SHADOW_PAD_DIP * s).round() as i32;
+        let card_x = wx + pad;
+        let card_y = wy + pad;
+        let card_w = (ww - pad * 2).max(1);
+        let card_h = (wh - pad * 2).max(1);
+        let radius_px = (PANEL_RADIUS_DIP * s).round() as i32;
+        let blur_key = (self.surface_style, self.light_glass, self.dpi);
+        let can_batch_blur = !self.fullscreen_suppressed
+            && self.transparency_enabled
+            && backdrop_blur_params(self.surface_style, self.light_glass).is_some()
+            && self.last_blur_key == Some(blur_key)
+            && self.blur_visible
+            && !self.blur_hwnd.is_invalid()
+            && unsafe {
+                IsWindowVisible(self.blur_hwnd).as_bool()
+                    && (((GetWindowLongPtrW(self.blur_hwnd, GWL_EXSTYLE) as u32)
+                        & WS_EX_TOPMOST.0)
+                        != 0)
+                        == self.lifted_topmost
+                    && GetWindow(self.hwnd, GW_HWNDNEXT).is_ok_and(|h| h == self.blur_hwnd)
+            };
+
+        if can_batch_blur {
+            if let Some(ref visual) = self.comp_visual {
+                let _ = visual.SetSize(Vector2 {
+                    X: card_w as f32,
+                    Y: card_h as f32,
+                });
+                if self.last_clip_size != Some((card_w, card_h, radius_px)) {
+                    let clipped = update_rounded_visual_clip(
+                        self.comp.as_deref(),
+                        visual,
+                        &mut self.comp_clip_geo,
+                        self.blur_hwnd,
+                        card_w as f32,
+                        card_h as f32,
+                        PANEL_RADIUS_DIP * s,
+                    );
+                    if clipped {
+                        self.last_clip_size = Some((card_w, card_h, radius_px));
+                    }
+                }
+            }
+            let flags = SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOSENDCHANGING;
+            let batched = unsafe {
+                BeginDeferWindowPos(2)
+                    .and_then(|hdwp| DeferWindowPos(hdwp, self.hwnd, None, wx, wy, ww, wh, flags))
+                    .and_then(|hdwp| {
+                        DeferWindowPos(
+                            hdwp,
+                            self.blur_hwnd,
+                            None,
+                            card_x,
+                            card_y,
+                            card_w,
+                            card_h,
+                            flags,
+                        )
+                    })
+                    .and_then(|hdwp| EndDeferWindowPos(hdwp))
+                    .is_ok()
+            };
+            if batched {
+                self.blur_hwnd_bounds = Some((card_x, card_y, card_w, card_h));
+                return;
+            }
+        }
+
         unsafe {
             let _ = SetWindowPos(
                 self.hwnd,
@@ -386,6 +472,9 @@ impl BoxInner {
         if !self.spec.edge_auto_hide || self.edge_drawer_open == open {
             return;
         }
+        crate::ui::notify_interactive_anim_frame();
+        let was_tucked = self.is_edge_tucked();
+        let prev_size = (self.win_w, self.win_h);
         self.edge_drawer_open = open;
         if !open {
             self.hover = None;
@@ -393,8 +482,18 @@ impl BoxInner {
         }
         self.edge_anim_from_t = self.edge_slide_spring.pos.clamp(0.0, 1.0);
         self.edge_anim_to_t = if open { 1.0 } else { 0.0 };
-        self.edge_anim_elapsed = 0.0;
+        self.edge_anim_elapsed = 0.008;
         self.edge_animating = true;
+        let progress = (self.edge_anim_elapsed / EDGE_ANIM_DUR_S).clamp(0.0, 1.0);
+        let eased = ease_out_cubic(progress);
+        let cur_t = (self.edge_anim_from_t
+            + (self.edge_anim_to_t - self.edge_anim_from_t) * eased)
+            .clamp(0.0, 1.0);
+        self.edge_slide_spring = Spring1D::still(cur_t);
+        self.apply_edge_drawer_bounds(cur_t);
+        if was_tucked != self.is_edge_tucked() || (self.win_w, self.win_h) != prev_size {
+            let _ = self.render();
+        }
         self.start_anim_timer();
     }
 
@@ -571,12 +670,13 @@ impl BoxInner {
             need_render = true;
         }
 
-        if !self.collapse_animating
-            && !self.edge_animating
-            && !self.scroll_animating
-            && !self.header_opacity_animating
-            && !self.hwnd.is_invalid()
-        {
+        let still_animating = self.collapse_animating
+            || self.edge_animating
+            || self.scroll_animating
+            || self.header_opacity_animating;
+        if still_animating {
+            crate::ui::notify_interactive_anim_frame();
+        } else if !self.hwnd.is_invalid() {
             self.high_res_timer = None;
             unsafe {
                 let _ = KillTimer(self.hwnd, TIMER_BOX_ANIM_ID);

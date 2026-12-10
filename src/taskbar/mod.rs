@@ -461,19 +461,21 @@ mod win {
             }
 
             let anim_busy = crate::ui::is_interactive_anim_active(140);
-            if self.style == TaskbarStyle::LiquidGlass && !anim_busy {
-                self.glass.sync(&taskbars);
+            if !anim_busy {
+                if self.style == TaskbarStyle::LiquidGlass {
+                    self.glass.sync(&taskbars);
+                }
+                if self.glass.sync_overflow() && explorer_pid != 0 {
+                    self.tap.reassert_hide(explorer_pid);
+                }
+                self.sync_alt_tab_state(explorer_pid, &taskbar_tids);
+                self.sync_hover_flyout_state(explorer_pid, &taskbar_tids);
+                self.sync_osd_state(explorer_pid, &taskbar_tids);
+                self.sync_menu_flyout_state(explorer_pid, &taskbar_tids);
+                self.sync_tooltip_state(explorer_pid, &taskbar_tids);
+                self.sync_input_switcher_state(explorer_pid, &taskbar_tids);
+                self.sync_shell_flyouts_state();
             }
-            if self.glass.sync_overflow() && explorer_pid != 0 {
-                self.tap.reassert_hide(explorer_pid);
-            }
-            self.sync_alt_tab_state(explorer_pid, &taskbar_tids);
-            self.sync_hover_flyout_state(explorer_pid, &taskbar_tids);
-            self.sync_osd_state(explorer_pid, &taskbar_tids);
-            self.sync_menu_flyout_state(explorer_pid, &taskbar_tids);
-            self.sync_tooltip_state(explorer_pid, &taskbar_tids);
-            self.sync_input_switcher_state(explorer_pid, &taskbar_tids);
-            self.sync_shell_flyouts_state();
             false
         }
 
