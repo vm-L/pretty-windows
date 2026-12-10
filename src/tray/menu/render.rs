@@ -2,7 +2,8 @@ use super::TrayMenuInner;
 use super::super::layout::{animated_tray_card_rect, TrayMenuHover, TrayMenuItem, TraySubmenuKind};
 use crate::color::Rgb;
 use crate::deskbox::DeskBoxTrayAction;
-use crate::ui::glass::{create_dc_render_target, d2d_rect, danger_text_color, draw_divider, draw_geometry_rim, draw_glass_interior, draw_row_highlight, draw_text_in_rect, identity_matrix, primary_text_color};
+use crate::file_searcher::FileSearcherTrayAction;
+use crate::ui::glass::{create_dc_render_target, create_text_format, d2d_rect, danger_text_color, draw_divider, draw_geometry_rim, draw_glass_interior, draw_row_highlight, draw_text_in_rect, identity_matrix, muted_text_color, primary_text_color};
 use crate::ui::{ease_out_cubic, ease_retract, popup_glass_recipe, rgb_luma, row_stagger_dy, window_master_alpha, GlassSurfaceStyle, PopupAnimPhase, RectF, PANEL_RADIUS_DIP};
 use std::mem::ManuallyDrop;
 use windows::core::Interface;
@@ -303,8 +304,8 @@ impl TrayMenuInner {
                             PopupAnimPhase::Opening => {
                                 if self.open_down {
                                     -row_stagger_dy(
-                                        5usize.saturating_sub(idx),
-                                        6,
+                                        6usize.saturating_sub(idx),
+                                        7,
                                         self.open_elapsed,
                                         self.open_spring.pos,
                                         s,
@@ -312,7 +313,7 @@ impl TrayMenuInner {
                                 } else {
                                     row_stagger_dy(
                                         idx,
-                                        6,
+                                        7,
                                         self.open_elapsed,
                                         self.open_spring.pos,
                                         s,
@@ -339,16 +340,25 @@ impl TrayMenuInner {
                             TrayMenuItem::MediaBar => self.mediabar_visible,
                             TrayMenuItem::MonitorBar => self.monitorbar_visible,
                             TrayMenuItem::DeskBox => self.deskbox_state.enabled,
+                            TrayMenuItem::FileSearcher => self.filesearcher_state.enabled,
                             TrayMenuItem::TaskbarStyle => {
                                 self.active_submenu == Some(TraySubmenuKind::TaskbarStyle)
                             }
                             TrayMenuItem::Autostart => self.autostart,
                             TrayMenuItem::Exit => false,
                         };
-                        let has_sub = matches!(item, TrayMenuItem::DeskBox | TrayMenuItem::TaskbarStyle);
+                        let has_sub = matches!(
+                            item,
+                            TrayMenuItem::DeskBox
+                                | TrayMenuItem::FileSearcher
+                                | TrayMenuItem::TaskbarStyle
+                        );
                         let sub_open_here = match item {
                             TrayMenuItem::DeskBox => {
                                 self.active_submenu == Some(TraySubmenuKind::DeskBox)
+                            }
+                            TrayMenuItem::FileSearcher => {
+                                self.active_submenu == Some(TraySubmenuKind::FileSearcher)
                             }
                             TrayMenuItem::TaskbarStyle => {
                                 self.active_submenu == Some(TraySubmenuKind::TaskbarStyle)
@@ -358,7 +368,13 @@ impl TrayMenuInner {
                         draw_row_highlight(
                             &self.rt,
                             rect,
-                            hovered || (sub_open_here && item == TrayMenuItem::DeskBox && !selected),
+                            hovered
+                                || (sub_open_here
+                                    && matches!(
+                                        item,
+                                        TrayMenuItem::DeskBox | TrayMenuItem::FileSearcher
+                                    )
+                                    && !selected),
                             selected && item != TrayMenuItem::TaskbarStyle,
                             accent,
                             s,
@@ -381,6 +397,7 @@ impl TrayMenuInner {
                             TrayMenuItem::MediaBar
                             | TrayMenuItem::MonitorBar
                             | TrayMenuItem::DeskBox
+                            | TrayMenuItem::FileSearcher
                             | TrayMenuItem::TaskbarStyle
                             | TrayMenuItem::Autostart => {
                                 let mut c = primary_text_color(self.light_glass);
@@ -404,6 +421,7 @@ impl TrayMenuInner {
                             TrayMenuItem::MediaBar => "媒体控制",
                             TrayMenuItem::MonitorBar => "系统监控",
                             TrayMenuItem::DeskBox => "桌面收纳",
+                            TrayMenuItem::FileSearcher => "文件搜索",
                             TrayMenuItem::TaskbarStyle => "美化风格",
                             TrayMenuItem::Autostart => "开机自启",
                             TrayMenuItem::Exit => "退出",
@@ -674,6 +692,99 @@ impl TrayMenuInner {
                                         fg,
                                     );
                                     if idx == 1 || idx == 4 {
+                                        draw_divider(&self.rt, rect, s, self.light_glass);
+                                    }
+                                }
+                            }
+                            Some(TraySubmenuKind::FileSearcher) => {
+                                let hint_fmt = create_text_format(
+                                    &self.dwrite_factory,
+                                    11.0 * s,
+                                    false,
+                                    true,
+                                    true,
+                                )
+                                .ok();
+                                let fs_rows = layout.sub_filesearcher_rows();
+                                for (idx, (action, mut rect)) in fs_rows.into_iter().enumerate() {
+                                    rect.left += slide_dx;
+                                    rect.right += slide_dx;
+                                    rect.top += sub_dy;
+                                    rect.bottom += sub_dy;
+
+                                    let hovered =
+                                        self.hover == Some(TrayMenuHover::SubFileSearcher(action));
+                                    let selected = action == FileSearcherTrayAction::ToggleEnabled
+                                        && self.filesearcher_state.enabled;
+                                    draw_row_highlight(
+                                        &self.rt,
+                                        rect,
+                                        hovered,
+                                        selected,
+                                        accent,
+                                        s,
+                                        self.light_glass,
+                                    );
+
+                                    let mut fg = primary_text_color(self.light_glass);
+                                    if !selected && !hovered {
+                                        fg.a *= 0.90;
+                                    }
+                                    let icon_cx = rect.left + 19.0 * s;
+                                    let icon_cy = (rect.top + rect.bottom) * 0.5;
+                                    if let Ok(icon_brush) = self.rt.CreateSolidColorBrush(&fg, None)
+                                    {
+                                        self.draw_filesearcher_action_icon(
+                                            action,
+                                            icon_cx,
+                                            icon_cy,
+                                            s,
+                                            &icon_brush,
+                                        );
+                                    }
+
+                                    let right_reserve = if action == FileSearcherTrayAction::Hotkey
+                                        && !self.filesearcher_state.hotkey_label.is_empty()
+                                    {
+                                        96.0 * s
+                                    } else {
+                                        10.0 * s
+                                    };
+                                    let label_rect = RectF::new(
+                                        rect.left + 34.0 * s,
+                                        rect.top,
+                                        rect.right - right_reserve,
+                                        rect.bottom,
+                                    );
+                                    draw_text_in_rect(
+                                        &self.dwrite_factory,
+                                        &self.rt,
+                                        action.label(),
+                                        label_rect,
+                                        &title_fmt,
+                                        fg,
+                                    );
+                                    if action == FileSearcherTrayAction::Hotkey
+                                        && !self.filesearcher_state.hotkey_label.is_empty()
+                                    {
+                                        if let Some(ref hf) = hint_fmt {
+                                            let hint_rect = RectF::new(
+                                                rect.right - 92.0 * s,
+                                                rect.top,
+                                                rect.right - 10.0 * s,
+                                                rect.bottom,
+                                            );
+                                            draw_text_in_rect(
+                                                &self.dwrite_factory,
+                                                &self.rt,
+                                                &self.filesearcher_state.hotkey_label,
+                                                hint_rect,
+                                                hf,
+                                                muted_text_color(self.light_glass),
+                                            );
+                                        }
+                                    }
+                                    if idx == 0 {
                                         draw_divider(&self.rt, rect, s, self.light_glass);
                                     }
                                 }

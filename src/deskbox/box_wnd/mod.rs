@@ -270,7 +270,16 @@ impl BoxWnd {
 
             let drop_target: IDropTarget =
                 BoxDropTarget::new(box_hwnd, WM_APP_DESKBOX_DROP, Arc::clone(&drop_shared)).into();
-            let dnd_registered = RegisterDragDrop(box_hwnd, &drop_target).is_ok();
+            // When running elevated, Windows UIPI blocks medium-integrity OLE `IDropTarget` drops,
+            // while `RegisterDragDrop` suppresses `WM_DROPFILES`. Fall back to `DragAcceptFiles` +
+            // `allow_drag_drop_uipi` when elevated so Explorer/Desktop drag-in still works!
+            let dnd_registered = if crate::system::is_process_elevated() {
+                crate::system::allow_drag_drop_uipi(box_hwnd);
+                windows::Win32::UI::Shell::DragAcceptFiles(box_hwnd, true);
+                false
+            } else {
+                RegisterDragDrop(box_hwnd, &drop_target).is_ok()
+            };
 
             let initial_edge_auto_hide = spec.edge_auto_hide;
             let initial_header_opacity = if spec.auto_hide_header && !spec.collapsed {

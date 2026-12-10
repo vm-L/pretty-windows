@@ -1,10 +1,11 @@
 use super::TrayMenuInner;
 use super::super::layout::TrayMenuItem;
 use crate::deskbox::{BoxViewMode, DeskBoxTrayAction};
+use crate::file_searcher::FileSearcherTrayAction;
 use crate::taskbar::TaskbarStyle;
 use crate::ui::glass::draw_music_note_icon;
 use windows::Win32::Graphics::Direct2D::Common::{D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_CLOSED, D2D1_FIGURE_END_OPEN, D2D_POINT_2F, D2D_RECT_F, D2D_SIZE_F};
-use windows::Win32::Graphics::Direct2D::{ID2D1SolidColorBrush, D2D1_ARC_SEGMENT, D2D1_ARC_SIZE_LARGE, D2D1_ROUNDED_RECT, D2D1_SWEEP_DIRECTION_CLOCKWISE};
+use windows::Win32::Graphics::Direct2D::{ID2D1SolidColorBrush, D2D1_ARC_SEGMENT, D2D1_ARC_SIZE_LARGE, D2D1_ELLIPSE, D2D1_ROUNDED_RECT, D2D1_SWEEP_DIRECTION_CLOCKWISE};
 
 impl TrayMenuInner {
     pub(super) unsafe fn draw_primary_icon(
@@ -66,6 +67,35 @@ impl TrayMenuInner {
                     };
                     self.rt.DrawRoundedRectangle(&tile, brush, 1.2 * s, stroke);
                 }
+            }
+            TrayMenuItem::FileSearcher => {
+                // Minimalist magnifying glass icon
+                let r = 3.5 * s;
+                let gx = cx - 1.1 * s;
+                let gy = cy - 1.1 * s;
+                self.rt.DrawEllipse(
+                    &D2D1_ELLIPSE {
+                        point: D2D_POINT_2F { x: gx, y: gy },
+                        radiusX: r,
+                        radiusY: r,
+                    },
+                    brush,
+                    1.35 * s,
+                    stroke,
+                );
+                self.rt.DrawLine(
+                    D2D_POINT_2F {
+                        x: gx + r * 0.72,
+                        y: gy + r * 0.72,
+                    },
+                    D2D_POINT_2F {
+                        x: cx + 4.7 * s,
+                        y: cy + 4.7 * s,
+                    },
+                    brush,
+                    1.45 * s,
+                    stroke,
+                );
             }
             TrayMenuItem::TaskbarStyle => {
                 // Minimal window monitor silhouette + accented bottom taskbar strip
@@ -656,6 +686,132 @@ impl TrayMenuInner {
                         stroke,
                     );
                 }
+            }
+        }
+    }
+
+    pub(super) unsafe fn draw_filesearcher_action_icon(
+        &self,
+        action: FileSearcherTrayAction,
+        cx: f32,
+        cy: f32,
+        s: f32,
+        brush: &ID2D1SolidColorBrush,
+    ) {
+        let stroke = self.round_stroke.as_ref();
+        match action {
+            FileSearcherTrayAction::ToggleEnabled => {
+                // Power-switch circle + top stem (matches DeskBox ToggleEnabled style)
+                self.rt.DrawEllipse(
+                    &D2D1_ELLIPSE {
+                        point: D2D_POINT_2F { x: cx, y: cy + 0.5 * s },
+                        radiusX: 4.1 * s,
+                        radiusY: 4.1 * s,
+                    },
+                    brush,
+                    1.3 * s,
+                    stroke,
+                );
+                self.rt.DrawLine(
+                    D2D_POINT_2F { x: cx, y: cy - 5.0 * s },
+                    D2D_POINT_2F { x: cx, y: cy - 0.8 * s },
+                    brush,
+                    1.4 * s,
+                    stroke,
+                );
+            }
+            FileSearcherTrayAction::Hotkey => {
+                // Minimalist keycap silhouette
+                let cap = D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        left: cx - 5.2 * s,
+                        top: cy - 3.9 * s,
+                        right: cx + 5.2 * s,
+                        bottom: cy + 3.9 * s,
+                    },
+                    radiusX: 1.8 * s,
+                    radiusY: 1.8 * s,
+                };
+                self.rt.DrawRoundedRectangle(&cap, brush, 1.25 * s, stroke);
+                for dx in [-2.6, 0.0, 2.6] {
+                    self.rt.DrawLine(
+                        D2D_POINT_2F { x: cx + (dx - 0.5) * s, y: cy - 1.1 * s },
+                        D2D_POINT_2F { x: cx + (dx + 0.5) * s, y: cy - 1.1 * s },
+                        brush,
+                        1.25 * s,
+                        stroke,
+                    );
+                }
+                self.rt.DrawLine(
+                    D2D_POINT_2F { x: cx - 2.4 * s, y: cy + 1.5 * s },
+                    D2D_POINT_2F { x: cx + 2.4 * s, y: cy + 1.5 * s },
+                    brush,
+                    1.25 * s,
+                    stroke,
+                );
+            }
+            FileSearcherTrayAction::ExcludeRules => {
+                // Minimalist filter / exclude list icon (circle with slash)
+                self.rt.DrawEllipse(
+                    &D2D1_ELLIPSE {
+                        point: D2D_POINT_2F { x: cx, y: cy },
+                        radiusX: 4.5 * s,
+                        radiusY: 4.5 * s,
+                    },
+                    brush,
+                    1.3 * s,
+                    stroke,
+                );
+                self.rt.DrawLine(
+                    D2D_POINT_2F { x: cx - 3.1 * s, y: cy - 3.1 * s },
+                    D2D_POINT_2F { x: cx + 3.1 * s, y: cy + 3.1 * s },
+                    brush,
+                    1.3 * s,
+                    stroke,
+                );
+            }
+            FileSearcherTrayAction::Help => {
+                // Minimalist circle with question mark
+                self.rt.DrawEllipse(
+                    &D2D1_ELLIPSE {
+                        point: D2D_POINT_2F { x: cx, y: cy },
+                        radiusX: 4.6 * s,
+                        radiusY: 4.6 * s,
+                    },
+                    brush,
+                    1.25 * s,
+                    stroke,
+                );
+                // Top hook of '?'
+                self.rt.DrawLine(
+                    D2D_POINT_2F { x: cx - 1.4 * s, y: cy - 1.6 * s },
+                    D2D_POINT_2F { x: cx, y: cy - 2.5 * s },
+                    brush,
+                    1.25 * s,
+                    stroke,
+                );
+                self.rt.DrawLine(
+                    D2D_POINT_2F { x: cx, y: cy - 2.5 * s },
+                    D2D_POINT_2F { x: cx + 1.5 * s, y: cy - 1.4 * s },
+                    brush,
+                    1.25 * s,
+                    stroke,
+                );
+                self.rt.DrawLine(
+                    D2D_POINT_2F { x: cx + 1.5 * s, y: cy - 1.4 * s },
+                    D2D_POINT_2F { x: cx, y: cy + 0.3 * s },
+                    brush,
+                    1.25 * s,
+                    stroke,
+                );
+                self.rt.FillEllipse(
+                    &D2D1_ELLIPSE {
+                        point: D2D_POINT_2F { x: cx, y: cy + 2.4 * s },
+                        radiusX: 0.75 * s,
+                        radiusY: 0.75 * s,
+                    },
+                    brush,
+                );
             }
         }
     }

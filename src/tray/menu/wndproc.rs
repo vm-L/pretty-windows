@@ -1,8 +1,8 @@
 use super::{
     TrayMenuInner, SHELL_DEACTIVATE_GRACE_MS, TIMER_MENU_FLOW_ID, WM_APP_TRAY_DESKBOX_ACTION,
-    WM_APP_TRAY_EXIT, WM_APP_TRAY_MENU_CLOSED, WM_APP_TRAY_SET_TASKBAR_STYLE,
-    WM_APP_TRAY_TOGGLE_AUTOSTART, WM_APP_TRAY_TOGGLE_MEDIABAR, WM_APP_TRAY_TOGGLE_MONITORBAR,
-    WM_MOUSELEAVE_MSG,
+    WM_APP_TRAY_EXIT, WM_APP_TRAY_FILESEARCHER_ACTION, WM_APP_TRAY_MENU_CLOSED,
+    WM_APP_TRAY_SET_TASKBAR_STYLE, WM_APP_TRAY_TOGGLE_AUTOSTART, WM_APP_TRAY_TOGGLE_MEDIABAR,
+    WM_APP_TRAY_TOGGLE_MONITORBAR, WM_MOUSELEAVE_MSG,
 };
 use super::super::layout::{TrayMenuHover, TrayMenuItem, TraySubmenuKind};
 use crate::system::is_shell_or_flyout_window;
@@ -59,18 +59,22 @@ pub(super) unsafe extern "system" fn tray_menu_wnd_proc(
             if (wparam.0 & 0xFFFF) as u32 == WA_INACTIVE {
                 let other_hwnd = HWND(lparam.0 as *mut core::ffi::c_void);
                 let reclaim_focus = if let Ok(mut state) = rc.try_borrow_mut() {
-                    let just_shown = state.shown_at.is_some_and(|t| {
-                        t.elapsed() < Duration::from_millis(SHELL_DEACTIVATE_GRACE_MS)
-                    });
-                    if just_shown
-                        && !state.shell_focus_reclaimed
-                        && (other_hwnd.is_invalid() || is_shell_or_flyout_window(other_hwnd))
-                    {
-                        state.shell_focus_reclaimed = true;
-                        true
-                    } else {
-                        state.begin_close_from_deactivate();
+                    if state.showing_guard || other_hwnd == state.host_hwnd {
                         false
+                    } else {
+                        let just_shown = state.shown_at.is_some_and(|t| {
+                            t.elapsed() < Duration::from_millis(SHELL_DEACTIVATE_GRACE_MS)
+                        });
+                        if just_shown
+                            && state.shell_focus_reclaims < 2
+                            && (other_hwnd.is_invalid() || is_shell_or_flyout_window(other_hwnd))
+                        {
+                            state.shell_focus_reclaims += 1;
+                            true
+                        } else {
+                            state.begin_close_from_deactivate();
+                            false
+                        }
                     }
                 } else {
                     false
@@ -138,11 +142,15 @@ pub(super) unsafe extern "system" fn tray_menu_wnd_proc(
                     Some(TrayMenuHover::Primary(TrayMenuItem::DeskBox)) => {
                         state.open_submenu(TraySubmenuKind::DeskBox)
                     }
+                    Some(TrayMenuHover::Primary(TrayMenuItem::FileSearcher)) => {
+                        state.open_submenu(TraySubmenuKind::FileSearcher)
+                    }
                     Some(TrayMenuHover::Primary(TrayMenuItem::TaskbarStyle)) => {
                         state.open_submenu(TraySubmenuKind::TaskbarStyle)
                     }
                     Some(TrayMenuHover::Primary(_)) => state.close_submenu(),
                     Some(TrayMenuHover::SubDeskBox(_))
+                    | Some(TrayMenuHover::SubFileSearcher(_))
                     | Some(TrayMenuHover::SubTaskbarStyle(_))
                     | None => false,
                 };
@@ -214,6 +222,12 @@ pub(super) unsafe extern "system" fn tray_menu_wnd_proc(
                         }
                         None
                     }
+                    Some(TrayMenuHover::Primary(TrayMenuItem::FileSearcher)) => {
+                        if state.open_submenu(TraySubmenuKind::FileSearcher) {
+                            let _ = state.render();
+                        }
+                        None
+                    }
                     Some(TrayMenuHover::Primary(TrayMenuItem::TaskbarStyle)) => {
                         if state.open_submenu(TraySubmenuKind::TaskbarStyle) {
                             let _ = state.render();
@@ -224,6 +238,16 @@ pub(super) unsafe extern "system" fn tray_menu_wnd_proc(
                         let _ = PostMessageW(
                             state.host_hwnd,
                             WM_APP_TRAY_DESKBOX_ACTION,
+                            WPARAM(action.to_u8() as usize),
+                            LPARAM(0),
+                        );
+                        state.begin_close();
+                        None
+                    }
+                    Some(TrayMenuHover::SubFileSearcher(action)) => {
+                        let _ = PostMessageW(
+                            state.host_hwnd,
+                            WM_APP_TRAY_FILESEARCHER_ACTION,
                             WPARAM(action.to_u8() as usize),
                             LPARAM(0),
                         );

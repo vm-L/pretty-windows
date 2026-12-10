@@ -10,14 +10,20 @@ pub use win::run;
 mod win {
     use super::layout::TrayClickFilter;
     use super::menu::{
-        DeskBoxMenuState, TrayMenu, WM_APP_TRAY_DESKBOX_ACTION, WM_APP_TRAY_EXIT,
-        WM_APP_TRAY_MENU_CLOSED, WM_APP_TRAY_SET_TASKBAR_STYLE, WM_APP_TRAY_TOGGLE_AUTOSTART,
-        WM_APP_TRAY_TOGGLE_MEDIABAR, WM_APP_TRAY_TOGGLE_MONITORBAR,
+        DeskBoxMenuState, FileSearcherMenuState, TrayMenu, WM_APP_TRAY_DESKBOX_ACTION,
+        WM_APP_TRAY_EXIT, WM_APP_TRAY_FILESEARCHER_ACTION, WM_APP_TRAY_MENU_CLOSED,
+        WM_APP_TRAY_SET_TASKBAR_STYLE, WM_APP_TRAY_TOGGLE_AUTOSTART, WM_APP_TRAY_TOGGLE_MEDIABAR,
+        WM_APP_TRAY_TOGGLE_MONITORBAR,
     };
     use crate::color::Rgb;
     use crate::deskbox::{
         pick_folder_for_new_portal, DeskBoxController, DeskBoxTrayAction,
         HOST_CMD_NEW_FOLDER_PORTAL, WM_APP_DESKBOX_HOST_CMD, WM_APP_DESKBOX_ZORDER_SYNC,
+    };
+    use crate::file_searcher::{
+        FileSearcherController, FileSearcherTrayAction, WM_APP_FS_CONFIRM_ELEVATE,
+        WM_APP_FS_HOTKEY_DONE, WM_APP_FS_IGNORE_RELOAD, WM_APP_FS_INDEX_READY,
+        WM_APP_FS_RELAUNCH_QUIT,
     };
     use crate::mediabar::config::{portable_config_path, Config};
     use crate::mediabar::MediaBarInstance;
@@ -28,7 +34,7 @@ mod win {
     use crate::monitorbar::MonitorBarInstance;
     use crate::system::{
         clear_overflow_notify_pending, is_autostart_enabled, is_light_taskbar,
-        set_autostart_enabled, system_accent_color, OverflowEventHook,
+        set_autostart_enabled_mode, system_accent_color, OverflowEventHook,
     };
     use crate::taskbar::{TaskbarController, TaskbarStyle};
     use crate::ui::{GlassSurfaceStyle, POPUP_FLOW_INTERVAL_MS};
@@ -62,7 +68,7 @@ mod win {
         LoadImageW, PostMessageW, PostQuitMessage, RegisterClassExW, RegisterWindowMessageW,
         SetTimer, SetWindowLongPtrW, TranslateMessage, GWLP_USERDATA, HICON, IDC_ARROW,
         IDI_APPLICATION, IMAGE_ICON, LR_DEFAULTCOLOR, LR_SHARED, MSG, SM_CXICON, SM_CXSMICON,
-        WM_APP, WM_DESTROY, WM_DISPLAYCHANGE, WM_ENDSESSION, WM_SETTINGCHANGE, WM_TIMER,
+        WM_APP, WM_DESTROY, WM_DISPLAYCHANGE, WM_ENDSESSION, WM_HOTKEY, WM_SETTINGCHANGE, WM_TIMER,
         WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_POPUP,
     };
 
@@ -76,6 +82,7 @@ mod win {
     const WM_APP_MEDIABAR_CLOSE_REQUEST: u32 = WM_APP + 25;
     const WM_APP_MONITORBAR_CLOSE_REQUEST: u32 = WM_APP + 28;
     const WM_APP_TRAY_OVERFLOW_CHANGED: u32 = WM_APP + 29;
+    const WM_APP_TRAY_SYNC_MENU: u32 = WM_APP + 32;
 
     static TASKBAR_CREATED_MSG: AtomicU32 = AtomicU32::new(0);
 
@@ -94,6 +101,7 @@ mod win {
         monitorbar_config_path: PathBuf,
         monitorbar: Option<MonitorBarInstance>,
         deskbox: DeskBoxController,
+        file_searcher: FileSearcherController,
         taskbar: TaskbarController,
         taskbar_timer_ms: u32,
         overflow_hook: OverflowEventHook,
@@ -116,6 +124,7 @@ mod win {
             self.mediabar.take();
             self.monitorbar.take();
             self.deskbox.shutdown_and_restore();
+            self.file_searcher.shutdown();
             crate::monitorbar::brightness::restore_software_gamma_on_exit();
             self.menu.hide();
             self.taskbar.restore_default_and_shutdown();
@@ -177,6 +186,11 @@ mod win {
                     GlassSurfaceStyle::from(taskbar.style()),
                     light_taskbar,
                 )?;
+                let file_searcher = FileSearcherController::new(
+                    hwnd,
+                    d2d_factory.clone(),
+                    dwrite_factory.clone(),
+                );
                 let (tray_icon, tray_icon_owned) = load_app_icon(tray_icon_size_for_dpi(dpi), false);
                 let _ = register_tray_icon(hwnd, tray_icon);
                 taskbar.set_overlay_notify_target(hwnd, WM_APP_TRAY_OVERFLOW_CHANGED);
@@ -203,6 +217,7 @@ mod win {
                     monitorbar_config_path,
                     monitorbar,
                     deskbox,
+                    file_searcher,
                     taskbar,
                     taskbar_timer_ms: 0,
                     overflow_hook,
@@ -256,15 +271,24 @@ mod win {
             }
         }
 
+        fn filesearcher_menu_state(&self) -> FileSearcherMenuState {
+            FileSearcherMenuState {
+                enabled: self.file_searcher.is_active(),
+                hotkey_label: self.file_searcher.hotkey_label(),
+            }
+        }
+
         fn sync_menu_state(&mut self) {
             let mediabar_on = self.is_mediabar_enabled();
             let monitorbar_on = self.is_monitorbar_enabled();
             let deskbox_state = self.deskbox_menu_state();
+            let fs_state = self.filesearcher_menu_state();
             let style = self.taskbar.style();
             self.menu.set_state(
                 mediabar_on,
                 monitorbar_on,
                 deskbox_state,
+                fs_state,
                 style,
                 is_autostart_enabled(),
             );
@@ -326,6 +350,7 @@ mod win {
             let effective_style = self.taskbar.style();
             self.deskbox
                 .refresh_surface_style(GlassSurfaceStyle::from(effective_style));
+            self.file_searcher.on_style_or_theme_changed();
             self.overflow_hook
                 .refresh_for_shell_experience_pid(self.taskbar.shell_experience_pid());
             self.overflow_hook
@@ -340,8 +365,20 @@ mod win {
 
         fn toggle_autostart(&mut self) {
             let next = !is_autostart_enabled();
-            let _ = set_autostart_enabled(next);
-            self.sync_menu_state();
+            let prefer_elevated = self.file_searcher.is_config_enabled();
+            let host_raw = self.hwnd.0 as isize;
+            // Offload `schtasks.exe` execution to a background thread so the tray UI never freezes.
+            std::thread::spawn(move || {
+                let _ = set_autostart_enabled_mode(next, prefer_elevated);
+                unsafe {
+                    let _ = PostMessageW(
+                        HWND(host_raw as *mut _),
+                        WM_APP_TRAY_SYNC_MENU,
+                        WPARAM(0),
+                        LPARAM(0),
+                    );
+                }
+            });
         }
 
         fn open_or_toggle_menu(&mut self, use_cursor: bool) {
@@ -370,6 +407,7 @@ mod win {
                 self.is_mediabar_enabled(),
                 self.is_monitorbar_enabled(),
                 self.deskbox_menu_state(),
+                self.filesearcher_menu_state(),
                 self.taskbar.style(),
                 is_autostart_enabled(),
             );
@@ -387,6 +425,7 @@ mod win {
             self.menu.set_system_theme(light, accent);
             self.taskbar.refresh_theme(light, accent);
             self.deskbox.refresh_theme(light);
+            self.file_searcher.on_style_or_theme_changed();
 
             if need_icon {
                 let (new_icon, new_owned) = load_app_icon(tray_icon_size_for_dpi(dpi), false);
@@ -536,6 +575,8 @@ mod win {
                     let elapsed_ms = state.started_at.elapsed().as_millis() as u64;
                     if let Some(decision) = state.click_filter.evaluate(event, elapsed_ms) {
                         state.open_or_toggle_menu(decision.use_cursor);
+                        let done_ms = state.started_at.elapsed().as_millis() as u64;
+                        state.click_filter.mark_handled_at(done_ms);
                     }
                 } else {
                     let _ = PostMessageW(hwnd, msg, wparam, lparam);
@@ -604,6 +645,81 @@ mod win {
                         let _ = PostMessageW(hwnd, msg, wparam, lparam);
                     }
                 }
+                LRESULT(0)
+            }
+            WM_APP_TRAY_FILESEARCHER_ACTION => {
+                if let Some(action) = FileSearcherTrayAction::from_u8(wparam.0 as u8) {
+                    let launch_ignore = if let Ok(mut state) = rc.try_borrow_mut() {
+                        let p = state.file_searcher.handle_tray_action(action);
+                        state.sync_menu_state();
+                        p
+                    } else {
+                        let _ = PostMessageW(hwnd, msg, wparam, lparam);
+                        None
+                    };
+                    // Launch Notepad completely OUTSIDE `RefMut<TrayHostState>` so COM/DDE message pumping
+                    // during `ShellExecuteW` can never collide with `TrayHostState`.
+                    if let Some(ignore_path) = launch_ignore {
+                        let _ = crate::system::launch_notepad_deelevated(&ignore_path);
+                    }
+                }
+                LRESULT(0)
+            }
+            WM_APP_TRAY_SYNC_MENU => {
+                if let Ok(mut state) = rc.try_borrow_mut() {
+                    state.sync_menu_state();
+                }
+                LRESULT(0)
+            }
+            WM_APP_FS_HOTKEY_DONE => {
+                if let Ok(mut state) = rc.try_borrow_mut() {
+                    state.file_searcher.on_hotkey_recorder_finished();
+                    state.sync_menu_state();
+                } else {
+                    let _ = PostMessageW(hwnd, msg, wparam, lparam);
+                }
+                LRESULT(0)
+            }
+            WM_HOTKEY => {
+                if let Ok(state) = rc.try_borrow() {
+                    let _ = state.file_searcher.on_hotkey(wparam.0 as i32);
+                }
+                LRESULT(0)
+            }
+            WM_APP_FS_INDEX_READY => {
+                if let Ok(state) = rc.try_borrow() {
+                    state.file_searcher.on_index_updated();
+                }
+                LRESULT(0)
+            }
+            WM_APP_FS_IGNORE_RELOAD => {
+                if let Ok(state) = rc.try_borrow() {
+                    state.file_searcher.reload_ignore_rules();
+                }
+                LRESULT(0)
+            }
+            WM_APP_FS_CONFIRM_ELEVATE => {
+                // Prepare config inside a short borrow, then invoke UAC ShellExecuteW completely
+                // outside any RefCell borrow so modal message pumping can never re-enter.
+                let need_uac = if let Ok(mut state) = rc.try_borrow_mut() {
+                    state.file_searcher.prepare_elevated_relaunch()
+                } else {
+                    false
+                };
+                if need_uac {
+                    if crate::system::relaunch_elevated() {
+                        let _ = DestroyWindow(hwnd);
+                    } else if let Ok(mut state) = rc.try_borrow_mut() {
+                        state.file_searcher.revert_elevated_relaunch();
+                        state.sync_menu_state();
+                    }
+                } else if let Ok(mut state) = rc.try_borrow_mut() {
+                    state.sync_menu_state();
+                }
+                LRESULT(0)
+            }
+            WM_APP_FS_RELAUNCH_QUIT => {
+                let _ = DestroyWindow(hwnd);
                 LRESULT(0)
             }
             WM_APP_DESKBOX_HOST_CMD => {

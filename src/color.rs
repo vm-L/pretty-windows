@@ -1,6 +1,40 @@
 /// Neutral fallback base color when screen sampling is unavailable (never forces Win11 blue).
 pub const NEUTRAL_BACKDROP_FALLBACK: Rgb = Rgb::new(128, 128, 130);
 
+/// Mirror of taskbar visual style placed in leaf module `crate::color` so `system`, `ui`,
+/// and feature modules stay strictly acyclic per `AGENTS.md`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum GlassSurfaceStyle {
+    Default,
+    Transparent,
+    Blur,
+    Acrylic,
+    #[default]
+    LiquidGlass,
+}
+
+impl GlassSurfaceStyle {
+    pub const fn to_u8(self) -> u8 {
+        match self {
+            Self::Default => 0,
+            Self::Transparent => 1,
+            Self::Blur => 2,
+            Self::Acrylic => 3,
+            Self::LiquidGlass => 4,
+        }
+    }
+
+    pub const fn from_u8(v: u8) -> Self {
+        match v {
+            0 => Self::Default,
+            1 => Self::Transparent,
+            2 => Self::Blur,
+            3 => Self::Acrylic,
+            _ => Self::LiquidGlass,
+        }
+    }
+}
+
 /// RGB color representation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Rgb {

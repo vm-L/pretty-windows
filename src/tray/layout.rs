@@ -1,4 +1,5 @@
 use crate::deskbox::DeskBoxTrayAction;
+use crate::file_searcher::FileSearcherTrayAction;
 use crate::taskbar::TaskbarStyle;
 use crate::ui::{
     ease_retract, PopupAnimPhase, RectF, DIVIDER_H_DIP, INNER_PAD_DIP, POPUP_FLOAT_GAP_DIP,
@@ -20,6 +21,7 @@ pub enum TrayMenuItem {
     MediaBar,
     MonitorBar,
     DeskBox,
+    FileSearcher,
     TaskbarStyle,
     Autostart,
     Exit,
@@ -30,6 +32,7 @@ pub enum TrayMenuItem {
 #[cfg_attr(not(windows), allow(dead_code))]
 pub enum TraySubmenuKind {
     DeskBox,
+    FileSearcher,
     TaskbarStyle,
 }
 
@@ -39,6 +42,7 @@ pub enum TraySubmenuKind {
 pub enum TrayMenuHover {
     Primary(TrayMenuItem),
     SubDeskBox(DeskBoxTrayAction),
+    SubFileSearcher(FileSearcherTrayAction),
     SubTaskbarStyle(TaskbarStyle),
 }
 
@@ -52,14 +56,17 @@ pub struct TrayMenuLayout {
     pub primary_rect: RectF,
     pub sub_style_rect: RectF,
     pub sub_deskbox_rect: RectF,
+    pub sub_filesearcher_rect: RectF,
     pub mediabar_rect: RectF,
     pub monitorbar_rect: RectF,
     pub deskbox_rect: RectF,
+    pub filesearcher_rect: RectF,
     pub taskbar_style_rect: RectF,
     pub autostart_rect: RectF,
     pub exit_rect: RectF,
     pub sub_style_rects: [RectF; 5],
     pub sub_deskbox_rects: [RectF; 9],
+    pub sub_filesearcher_rects: [RectF; 4],
 }
 
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -74,30 +81,51 @@ impl TrayMenuLayout {
         let gap = ROW_GAP_DIP * s;
         let div_h = DIVIDER_H_DIP * s;
 
-        let pri_h = inner * 2.0 + rh * 6.0 + gap * 4.0 + div_h;
+        let pri_h = inner * 2.0 + rh * 7.0 + gap * 5.0 + div_h;
         let sub_style_h = inner * 2.0 + rh * 5.0 + gap * 4.0;
         // DeskBox submenu groups: [ToggleEnabled, ToggleHideDesktopIcons] | [AutoFitAll, LockAll, UnlockAll] | [4 ViewModes]
         let sub_db_h = inner * 2.0 + rh * 9.0 + gap * 6.0 + div_h * 2.0;
-        let max_card_h = pri_h.max(sub_style_h).max(sub_db_h);
+        // FileSearcher submenu groups: [ToggleEnabled] | [Hotkey, ExcludeRules, Help]
+        let sub_fs_h = inner * 2.0 + rh * 4.0 + gap * 2.0 + div_h;
+        let max_card_h = pri_h.max(sub_style_h).max(sub_db_h).max(sub_fs_h);
 
         let win_w = (pad * 2.0 + pri_w + sub_w).round() as i32;
         let win_h = (pad * 2.0 + max_card_h).round() as i32;
         let content_right = (win_w as f32) - pad;
         let content_bottom = (win_h as f32) - pad;
 
-        let (pri_top, pri_bottom, sub_style_top, sub_style_bottom, sub_db_top, sub_db_bottom) =
-            if open_down {
-                (pad, pad + pri_h, pad, pad + sub_style_h, pad, pad + sub_db_h)
-            } else {
-                (
-                    content_bottom - pri_h,
-                    content_bottom,
-                    content_bottom - sub_style_h,
-                    content_bottom,
-                    content_bottom - sub_db_h,
-                    content_bottom,
-                )
-            };
+        let (
+            pri_top,
+            pri_bottom,
+            sub_style_top,
+            sub_style_bottom,
+            sub_db_top,
+            sub_db_bottom,
+            sub_fs_top,
+            sub_fs_bottom,
+        ) = if open_down {
+            (
+                pad,
+                pad + pri_h,
+                pad,
+                pad + sub_style_h,
+                pad,
+                pad + sub_db_h,
+                pad,
+                pad + sub_fs_h,
+            )
+        } else {
+            (
+                content_bottom - pri_h,
+                content_bottom,
+                content_bottom - sub_style_h,
+                content_bottom,
+                content_bottom - sub_db_h,
+                content_bottom,
+                content_bottom - sub_fs_h,
+                content_bottom,
+            )
+        };
 
         let (primary_rect, sub_style_rect, sub_left, sub_right) = if sub_open_left {
             let seam_x = pad + sub_w;
@@ -130,6 +158,9 @@ impl TrayMenuLayout {
         let deskbox_rect = RectF::new(px0, py, px1, py + rh);
         py = deskbox_rect.bottom + gap;
 
+        let filesearcher_rect = RectF::new(px0, py, px1, py + rh);
+        py = filesearcher_rect.bottom + gap;
+
         let taskbar_style_rect = RectF::new(px0, py, px1, py + rh);
         py = taskbar_style_rect.bottom + div_h;
 
@@ -139,6 +170,7 @@ impl TrayMenuLayout {
         let exit_rect = RectF::new(px0, py, px1, py + rh);
 
         let sub_deskbox_rect = RectF::new(sub_left, sub_db_top, sub_right, sub_db_bottom);
+        let sub_filesearcher_rect = RectF::new(sub_left, sub_fs_top, sub_right, sub_fs_bottom);
 
         let sx0 = sub_style_rect.left + inner;
         let sx1 = sub_style_rect.right - inner;
@@ -156,6 +188,13 @@ impl TrayMenuLayout {
             db_y += rh + if idx == 1 || idx == 4 { div_h } else { gap };
         }
 
+        let mut fs_y = sub_filesearcher_rect.top + inner;
+        let mut sub_filesearcher_rects = [RectF::new(0.0, 0.0, 0.0, 0.0); 4];
+        for (idx, r) in sub_filesearcher_rects.iter_mut().enumerate() {
+            *r = RectF::new(sx0, fs_y, sx1, fs_y + rh);
+            fs_y += rh + if idx == 0 { div_h } else { gap };
+        }
+
         Self {
             scale: s,
             win_w,
@@ -163,29 +202,34 @@ impl TrayMenuLayout {
             primary_rect,
             sub_style_rect,
             sub_deskbox_rect,
+            sub_filesearcher_rect,
             mediabar_rect,
             monitorbar_rect,
             deskbox_rect,
+            filesearcher_rect,
             taskbar_style_rect,
             autostart_rect,
             exit_rect,
             sub_style_rects,
             sub_deskbox_rects,
+            sub_filesearcher_rects,
         }
     }
 
     pub fn sub_rect_for(&self, kind: TraySubmenuKind) -> RectF {
         match kind {
             TraySubmenuKind::DeskBox => self.sub_deskbox_rect,
+            TraySubmenuKind::FileSearcher => self.sub_filesearcher_rect,
             TraySubmenuKind::TaskbarStyle => self.sub_style_rect,
         }
     }
 
-    pub fn primary_rows(&self) -> [(TrayMenuItem, RectF); 6] {
+    pub fn primary_rows(&self) -> [(TrayMenuItem, RectF); 7] {
         [
             (TrayMenuItem::MediaBar, self.mediabar_rect),
             (TrayMenuItem::MonitorBar, self.monitorbar_rect),
             (TrayMenuItem::DeskBox, self.deskbox_rect),
+            (TrayMenuItem::FileSearcher, self.filesearcher_rect),
             (TrayMenuItem::TaskbarStyle, self.taskbar_style_rect),
             (TrayMenuItem::Autostart, self.autostart_rect),
             (TrayMenuItem::Exit, self.exit_rect),
@@ -213,6 +257,15 @@ impl TrayMenuLayout {
             (DeskBoxTrayAction::ALL[6], self.sub_deskbox_rects[6]),
             (DeskBoxTrayAction::ALL[7], self.sub_deskbox_rects[7]),
             (DeskBoxTrayAction::ALL[8], self.sub_deskbox_rects[8]),
+        ]
+    }
+
+    pub fn sub_filesearcher_rows(&self) -> [(FileSearcherTrayAction, RectF); 4] {
+        [
+            (FileSearcherTrayAction::ALL[0], self.sub_filesearcher_rects[0]),
+            (FileSearcherTrayAction::ALL[1], self.sub_filesearcher_rects[1]),
+            (FileSearcherTrayAction::ALL[2], self.sub_filesearcher_rects[2]),
+            (FileSearcherTrayAction::ALL[3], self.sub_filesearcher_rects[3]),
         ]
     }
 
@@ -245,6 +298,13 @@ impl TrayMenuLayout {
                 for (action, rect) in self.sub_deskbox_rows() {
                     if rect.contains(x, y) {
                         return Some(TrayMenuHover::SubDeskBox(action));
+                    }
+                }
+            }
+            Some(TraySubmenuKind::FileSearcher) if self.sub_filesearcher_rect.contains(x, y) => {
+                for (action, rect) in self.sub_filesearcher_rows() {
+                    if rect.contains(x, y) {
+                        return Some(TrayMenuHover::SubFileSearcher(action));
                     }
                 }
             }
@@ -409,7 +469,7 @@ pub const TRAY_EVENT_CONTEXTMENU: u32 = 0x007B;
 pub const TRAY_EVENT_NIN_SELECT: u32 = 0x0400;
 pub const TRAY_EVENT_NIN_KEYSELECT: u32 = 0x0401;
 
-const TRAY_COMPANION_DEDUP_MS: u64 = 85;
+const TRAY_COMPANION_DEDUP_MS: u64 = 180;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -456,6 +516,15 @@ impl TrayClickFilter {
 
         self.last = Some((kind, event, now_ms));
         Some(TrayClickDecision { kind, use_cursor })
+    }
+
+    /// Updates the timestamp of the last handled event after synchronous menu opening completes,
+    /// preventing a queued companion event (`NIN_SELECT` / `WM_CONTEXTMENU`) from the same physical
+    /// click from slipping past dedup when first-open rendering takes longer than `TRAY_COMPANION_DEDUP_MS`.
+    pub fn mark_handled_at(&mut self, completed_ms: u64) {
+        if let Some((_, _, ref mut prev_ms)) = self.last {
+            *prev_ms = completed_ms.max(*prev_ms);
+        }
     }
 }
 
@@ -510,9 +579,16 @@ mod tests {
                         .abs()
                         < 0.05
                 );
-                assert!(layout.deskbox_rect.bottom < layout.taskbar_style_rect.top);
+                assert!(layout.deskbox_rect.bottom < layout.filesearcher_rect.top);
                 assert!(
-                    (layout.taskbar_style_rect.top - layout.deskbox_rect.bottom - ROW_GAP_DIP * s)
+                    (layout.filesearcher_rect.top - layout.deskbox_rect.bottom - ROW_GAP_DIP * s)
+                        .abs()
+                        < 0.05
+                );
+                assert!(layout.filesearcher_rect.bottom < layout.taskbar_style_rect.top);
+                assert!(
+                    (layout.taskbar_style_rect.top - layout.filesearcher_rect.bottom
+                        - ROW_GAP_DIP * s)
                         .abs()
                         < 0.05
                 );
@@ -800,9 +876,20 @@ mod tests {
         );
         assert_eq!(filter.evaluate(TRAY_EVENT_NIN_SELECT, 1061), None);
 
-        // 6. Keyboard activation uses tray icon rect anchor (`use_cursor: false`)
+        // 6. Cold first-open takes 240ms: queued companion NIN_SELECT arrives right after show() returns -> deduped!
         assert_eq!(
-            filter.evaluate(TRAY_EVENT_NIN_KEYSELECT, 1200),
+            filter.evaluate(TRAY_EVENT_LBUTTONUP, 1500),
+            Some(TrayClickDecision {
+                kind: TrayTriggerKind::Left,
+                use_cursor: true,
+            })
+        );
+        filter.mark_handled_at(1740);
+        assert_eq!(filter.evaluate(TRAY_EVENT_NIN_SELECT, 1742), None);
+
+        // 7. Keyboard activation uses tray icon rect anchor (`use_cursor: false`)
+        assert_eq!(
+            filter.evaluate(TRAY_EVENT_NIN_KEYSELECT, 2000),
             Some(TrayClickDecision {
                 kind: TrayTriggerKind::Keyboard,
                 use_cursor: false,

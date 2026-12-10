@@ -98,8 +98,13 @@ pub fn resolve_unified_accent(backdrop_bg: Rgb, light_glass: bool) -> (Rgb, Rgb)
     )
 }
 
-/// Returns `true` if Pretty Windows is configured to launch the current executable at Windows startup.
+/// Returns `true` if Pretty Windows is configured to launch at Windows startup
+/// (either via HKCU Run registry key or via elevated Task Scheduler logon task).
 pub fn is_autostart_enabled() -> bool {
+    is_hkcu_run_autostart_enabled() || super::is_elevated_autostart_task_enabled()
+}
+
+fn is_hkcu_run_autostart_enabled() -> bool {
     let Ok(exe_path) = std::env::current_exe() else {
         return false;
     };
@@ -144,8 +149,42 @@ pub fn is_autostart_enabled() -> bool {
     }
 }
 
-/// Enables or disables auto-start in HKCU Run registry key.
+/// Enables or disables auto-start, automatically selecting highest-privilege Task Scheduler
+/// when `prefer_elevated` is true (and current process has admin privileges) or standard HKCU Run otherwise.
+pub fn set_autostart_enabled_mode(enable: bool, prefer_elevated: bool) -> bool {
+    if !enable {
+        let hkcu_ok = set_hkcu_run_autostart(false);
+        let task_ok = if super::is_process_elevated() {
+            super::remove_elevated_autostart_task()
+        } else {
+            // Cannot remove an existing elevated Task Scheduler entry without admin rights.
+            !super::is_elevated_autostart_task_enabled()
+        };
+        return hkcu_ok && task_ok;
+    }
+
+    if prefer_elevated && super::is_process_elevated() {
+        if let Ok(exe_path) = std::env::current_exe() {
+            if super::install_elevated_autostart_task(&exe_path) {
+                let _ = set_hkcu_run_autostart(false);
+                return true;
+            }
+        }
+    }
+
+    if super::is_process_elevated() {
+        let _ = super::remove_elevated_autostart_task();
+    }
+    set_hkcu_run_autostart(true)
+}
+
+/// Enables or disables auto-start in HKCU Run registry key (compatibility wrapper).
+#[allow(dead_code)]
 pub fn set_autostart_enabled(enable: bool) -> bool {
+    set_autostart_enabled_mode(enable, false)
+}
+
+fn set_hkcu_run_autostart(enable: bool) -> bool {
     unsafe {
         let mut hkey = HKEY::default();
         let open_res = if enable {
@@ -164,7 +203,7 @@ pub fn set_autostart_enabled(enable: bool) -> bool {
             RegOpenKeyExW(HKEY_CURRENT_USER, RUN_SUBKEY, 0, KEY_WRITE, &mut hkey)
         };
         if open_res.0 != 0 {
-            return false;
+            return !enable && open_res.0 == 2; // ERROR_FILE_NOT_FOUND when disabling
         }
         let ok = if enable {
             let Ok(exe_path) = std::env::current_exe() else {

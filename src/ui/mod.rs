@@ -1,3 +1,4 @@
+pub mod floating;
 #[cfg(windows)]
 pub mod glass;
 
@@ -96,39 +97,8 @@ pub fn is_interactive_anim_active(grace_ms: u64) -> bool {
     now.saturating_sub(last) <= grace_ms
 }
 
-/// Mirror of taskbar visual style exposed in `crate::ui` so all popup surfaces harmonize with the taskbar
-/// without coupling `mediabar` / `monitorbar` to `taskbar`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
-pub enum GlassSurfaceStyle {
-    Default,
-    Transparent,
-    Blur,
-    Acrylic,
-    #[default]
-    LiquidGlass,
-}
-
-impl GlassSurfaceStyle {
-    pub const fn to_u8(self) -> u8 {
-        match self {
-            Self::Default => 0,
-            Self::Transparent => 1,
-            Self::Blur => 2,
-            Self::Acrylic => 3,
-            Self::LiquidGlass => 4,
-        }
-    }
-
-    pub const fn from_u8(v: u8) -> Self {
-        match v {
-            0 => Self::Default,
-            1 => Self::Transparent,
-            2 => Self::Blur,
-            3 => Self::Acrylic,
-            _ => Self::LiquidGlass,
-        }
-    }
-}
+/// Re-exported from leaf module `crate::color` so `color -> system -> ui` stays strictly acyclic.
+pub use crate::color::GlassSurfaceStyle;
 
 /// Calibrated popup glass material parameters harmonized with the active taskbar style and underlying luminance.
 #[derive(Clone, Copy, Debug, PartialEq)]

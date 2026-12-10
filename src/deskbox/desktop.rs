@@ -560,7 +560,11 @@ pub struct DesktopIconGuard {
 
 impl DesktopIconGuard {
     pub fn set_hidden(&mut self, hide: bool) {
+        let explicitly_unhiding = self.want_hidden && !hide;
         self.want_hidden = hide;
+        if explicitly_unhiding {
+            self.hidden_by_us = true;
+        }
         self.sync();
     }
 
@@ -580,8 +584,10 @@ impl DesktopIconGuard {
             if self.want_hidden {
                 if currently_visible {
                     let _ = ShowWindow(lv, SW_HIDE);
-                    self.hidden_by_us = true;
                 }
+                // Always record ownership while `want_hidden` is true so that even if a prior
+                // instance exited abnormally leaving SysListView32 hidden, future restore/exit recovers it.
+                self.hidden_by_us = true;
             } else if self.hidden_by_us {
                 if !currently_visible {
                     let _ = ShowWindow(lv, SW_SHOW);
@@ -629,7 +635,12 @@ pub fn pick_folder_dialog(owner: HWND) -> Option<PathBuf> {
 }
 
 /// Launches a file, folder, application, or shortcut using Windows Shell default verb.
+/// Delegates via non-elevated Explorer token when `PrettyWindows.exe` runs elevated so launched apps
+/// never inherit Administrator privileges.
 pub fn open_item_in_shell(path: &Path) -> bool {
+    if crate::system::is_process_elevated() {
+        return crate::system::open_path_deelevated(&path.to_string_lossy());
+    }
     let target_wide = HSTRING::from(path.as_os_str());
     let parent_wide = if path.is_file() {
         path.parent()
@@ -654,8 +665,11 @@ pub fn open_item_in_shell(path: &Path) -> bool {
     (ret.0 as isize) > 32
 }
 
-/// Opens a directory in Windows File Explorer.
+/// Opens a directory in Windows File Explorer (de-elevated when running as administrator).
 pub fn open_folder_in_explorer(dir: &Path) -> bool {
+    if crate::system::is_process_elevated() {
+        return crate::system::open_path_deelevated(&dir.to_string_lossy());
+    }
     let dir_wide = HSTRING::from(dir.as_os_str());
     let ret = unsafe {
         ShellExecuteW(

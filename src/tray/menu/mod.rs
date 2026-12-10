@@ -24,7 +24,8 @@ use windows::Win32::Graphics::Direct2D::{ID2D1Bitmap, ID2D1DCRenderTarget, ID2D1
 use windows::Win32::Graphics::DirectWrite::{IDWriteFactory, IDWriteTextFormat};
 use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, GetForegroundWindow, IsWindowVisible, KillTimer, LoadCursorW, RegisterClassExW, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, GWLP_USERDATA, HCURSOR, HWND_TOPMOST, IDC_ARROW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, WM_APP, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP};
+use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
+use windows::Win32::UI::WindowsAndMessaging::{AllowSetForegroundWindow, BringWindowToTop, CreateWindowExW, DestroyWindow, GetForegroundWindow, GetWindowThreadProcessId, IsWindowVisible, KillTimer, LoadCursorW, RegisterClassExW, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, ASFW_ANY, GWLP_USERDATA, HCURSOR, HWND_TOPMOST, IDC_ARROW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, WM_APP, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP};
 
 pub const WM_APP_TRAY_TOGGLE_MEDIABAR: u32 = WM_APP + 21;
 pub const WM_APP_TRAY_TOGGLE_AUTOSTART: u32 = WM_APP + 22;
@@ -33,6 +34,7 @@ pub const WM_APP_TRAY_MENU_CLOSED: u32 = WM_APP + 24;
 pub const WM_APP_TRAY_SET_TASKBAR_STYLE: u32 = WM_APP + 26;
 pub const WM_APP_TRAY_TOGGLE_MONITORBAR: u32 = WM_APP + 27;
 pub const WM_APP_TRAY_DESKBOX_ACTION: u32 = WM_APP + 30;
+pub const WM_APP_TRAY_FILESEARCHER_ACTION: u32 = WM_APP + 31;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub struct DeskBoxMenuState {
@@ -41,10 +43,16 @@ pub struct DeskBoxMenuState {
     pub default_view_mode: BoxViewMode,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct FileSearcherMenuState {
+    pub enabled: bool,
+    pub hotkey_label: String,
+}
+
 const WM_MOUSELEAVE_MSG: u32 = 0x02A3;
 const TRAY_MENU_CLASS_NAME: PCWSTR = w!("PrettyWindowsTrayMenuWnd");
 const TIMER_MENU_FLOW_ID: usize = 1;
-const SHELL_DEACTIVATE_GRACE_MS: u64 = 80;
+const SHELL_DEACTIVATE_GRACE_MS: u64 = 220;
 
 struct InitHwndGuard(Option<HWND>);
 
@@ -84,6 +92,7 @@ struct TrayMenuInner {
     mediabar_visible: bool,
     monitorbar_visible: bool,
     deskbox_state: DeskBoxMenuState,
+    filesearcher_state: FileSearcherMenuState,
     taskbar_style: TaskbarStyle,
     autostart: bool,
     hover: Option<TrayMenuHover>,
@@ -110,7 +119,8 @@ struct TrayMenuInner {
     open_elapsed: f32,
     close_progress: f32,
     shown_at: Option<Instant>,
-    shell_focus_reclaimed: bool,
+    showing_guard: bool,
+    shell_focus_reclaims: u8,
     close_by_deactivate_at: Option<Instant>,
     timer_interval_ms: u32,
     cached_fmt: Option<(u32, IDWriteTextFormat)>,
@@ -182,6 +192,7 @@ impl TrayMenu {
                 mediabar_visible: true,
                 monitorbar_visible: true,
                 deskbox_state: DeskBoxMenuState::default(),
+                filesearcher_state: FileSearcherMenuState::default(),
                 taskbar_style: TaskbarStyle::default(),
                 autostart: false,
                 hover: None,
@@ -208,7 +219,8 @@ impl TrayMenu {
                 open_elapsed: 1.0,
                 close_progress: 0.0,
                 shown_at: None,
-                shell_focus_reclaimed: false,
+                showing_guard: false,
+                shell_focus_reclaims: 0,
                 close_by_deactivate_at: None,
                 timer_interval_ms: 0,
                 cached_fmt: None,
@@ -281,6 +293,7 @@ impl TrayMenu {
         mediabar_visible: bool,
         monitorbar_visible: bool,
         deskbox_state: DeskBoxMenuState,
+        filesearcher_state: FileSearcherMenuState,
         taskbar_style: TaskbarStyle,
         autostart: bool,
     ) {
@@ -289,6 +302,7 @@ impl TrayMenu {
             s.mediabar_visible = mediabar_visible;
             s.monitorbar_visible = monitorbar_visible;
             s.deskbox_state = deskbox_state;
+            s.filesearcher_state = filesearcher_state;
             s.taskbar_style = taskbar_style;
             s.autostart = autostart;
             if visible {
@@ -340,6 +354,7 @@ impl TrayMenu {
         mediabar_visible: bool,
         monitorbar_visible: bool,
         deskbox_state: DeskBoxMenuState,
+        filesearcher_state: FileSearcherMenuState,
         taskbar_style: TaskbarStyle,
         autostart: bool,
     ) {
@@ -351,6 +366,7 @@ impl TrayMenu {
             s.mediabar_visible = mediabar_visible;
             s.monitorbar_visible = monitorbar_visible;
             s.deskbox_state = deskbox_state;
+            s.filesearcher_state = filesearcher_state;
             s.taskbar_style = taskbar_style;
             s.autostart = autostart;
             s.hover = None;
@@ -471,10 +487,12 @@ impl TrayMenu {
             s.open_elapsed = 0.0;
             s.close_progress = 0.0;
             s.close_by_deactivate_at = None;
-            s.shell_focus_reclaimed = false;
-            s.shown_at = Some(Instant::now());
+            s.shell_focus_reclaims = 0;
 
             let _ = s.render();
+            // Timestamp AFTER cold first-open render so D2D/DWrite cache warmup never consumes the grace window.
+            s.showing_guard = true;
+            s.shown_at = Some(Instant::now());
         }
 
         unsafe {
@@ -488,11 +506,30 @@ impl TrayMenu {
                 SWP_SHOWWINDOW,
             );
             if GetForegroundWindow() != self.hwnd {
-                let _ = SetForegroundWindow(host_hwnd);
+                let _ = AllowSetForegroundWindow(ASFW_ANY);
                 let _ = SetForegroundWindow(self.hwnd);
+                if GetForegroundWindow() != self.hwnd {
+                    let fg = GetForegroundWindow();
+                    let cur_tid = GetCurrentThreadId();
+                    let fg_tid = if !fg.0.is_null() {
+                        GetWindowThreadProcessId(fg, None)
+                    } else {
+                        0
+                    };
+                    let attached = fg_tid != 0
+                        && fg_tid != cur_tid
+                        && AttachThreadInput(fg_tid, cur_tid, true).as_bool();
+                    let _ = BringWindowToTop(self.hwnd);
+                    let _ = SetForegroundWindow(self.hwnd);
+                    if attached {
+                        let _ = AttachThreadInput(fg_tid, cur_tid, false);
+                    }
+                }
             }
         }
         if let Ok(mut s) = self.inner.try_borrow_mut() {
+            s.showing_guard = false;
+            s.shown_at = Some(Instant::now());
             s.last_flow_tick = Instant::now();
             s.last_color_tick = s.last_flow_tick;
             s.sync_timer_rate();
@@ -532,7 +569,8 @@ impl TrayMenuInner {
         self.open_elapsed = 1.0;
         self.close_progress = 0.0;
         self.shown_at = None;
-        self.shell_focus_reclaimed = false;
+        self.showing_guard = false;
+        self.shell_focus_reclaims = 0;
         self.active_submenu = None;
         self.sub_width_spring = Spring1D::still(0.0);
         self.sub_fade_elapsed = 0.0;

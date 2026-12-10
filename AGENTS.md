@@ -49,12 +49,19 @@ src/
 ├── color.rs           # 跨平台色彩与像素算法（RGB/HSL、主题强调色校准、封面主色提取、盒式高斯模糊）
 ├── system/            # 共享系统能力、窗口 Z-order 守卫、跨栏防碰撞与单元测试
 │   ├── mod.rs         # 跨平台表面风格共享状态、Shell/遮挡分类、水平防碰撞纯函数及单元测试
-│   ├── theme.rs       # [Windows] 任务栏深浅主题、透明效果开关、系统强调色与开机自启注册表
+│   ├── theme.rs       # [Windows] 任务栏深浅主题、透明效果开关、系统强调色与双模式开机自启
+│   ├── elevation.rs   # [Windows] 管理员权限探测、UAC 提权重启、Explorer 令牌降权启动、UIPI 放行与计划任务高权限自启
 │   ├── window_state.rs# [Windows] 窗口 ZBID 探测、全屏与遮挡抑制判定及后置背景锚点计算
 │   ├── overlay_guard.rs# [Windows] WinEvent 触发式 Z-order 守卫与瞬态飞出遮挡矩形采集
 │   └── bar_registry.rs# [Windows] MediaBar / MonitorBar 共享跨栏坐标注册与重排协调
 ├── ui/
 │   ├── mod.rs         # 跨平台 UI 设计 Token、RectF、弹簧与缓动物理、液态丝绸光场算法
+│   ├── floating/      # 公共可复用浮窗模块（风格联动表面、居中/锚点布局、悬浮提示、确认卡、速查卡与快捷键录制条）
+│   │   ├── mod.rs     # 跨平台与 Windows 浮窗导出
+│   │   ├── layout.rs  # 跨平台浮窗定位钳位、HotkeySpec 解析格式化与卡片布局单测
+│   │   ├── surface.rs # [Windows] FloatingSurface 五层风格联动渲染、弹簧显隐与设备丢失恢复
+│   │   ├── tooltip.rs # [Windows] FloatingTooltip 通用点击穿透悬浮提示胶囊
+│   │   └── dialogs.rs # [Windows] ConfirmDialog / InfoCard / HotkeyRecorderPopup 通用浮窗组件
 │   └── glass/         # [Windows] 共享 Liquid Glass Direct2D 渲染原语、实时 Composition 模糊与桌面背景折射
 │       ├── mod.rs     # LayeredSurface DIB 容器、D2D RenderTarget/TextFormat/色板工具与统一导出
 │       ├── composition.rs# WinRT Windows.UI.Composition 实时背景高斯模糊与线程级 DispatcherQueue 管理
@@ -70,6 +77,20 @@ src/
 │       ├── render.rs  # 融合轮廓几何路径、三层投影与 Direct2D 渲染实现
 │       ├── icons.rs   # 托盘菜单一级图标、DeskBox 动作图标与五档风格缩略图标绘制
 │       └── wndproc.rs # Win32 消息处理、悬停反馈与菜单项动作分派
+├── file_searcher/     # 独立的纯 NTFS 全盘文件搜索模块（FileSearcher，仅依赖 crate::color / crate::ui / crate::system）
+│   ├── mod.rs         # FileSearcherController 生命周期、全局快捷键、托盘动作与帮助速查卡定义
+│   ├── config.rs      # FileSearcher.toml 持久化配置、固定/高频计数与托盘子菜单动作枚举
+│   ├── ignore.rs      # .gitignore 风格排除规则逐行容错解析与匹配器（自动跳过非法单条规则）
+│   ├── pinyin.rs      # 零依赖中文全拼/首字母匹配与高亮区间计算（配合 pinyin_table.rs）
+│   ├── query.rs       # Everything 风格查询语法解析（多词/拼音/ext:/dir:/file:/通配/!/路径/size:/dm:）
+│   ├── rank.rs        # 固定项优先 + 纯累计高频优先 + 匹配度排序引擎
+│   ├── layout.rs      # 跨平台 Spotlight 搜索条、结果行、右侧 4 图标与预览栏几何及单元测试
+│   ├── ntfs.rs        # [Windows] NTFS MFT 枚举（FSCTL_ENUM_USN_DATA）与 USN Journal 实时增量监听
+│   ├── watcher.rs     # [Windows] FileSearcher.ignore 变更监听与自动热重载
+│   ├── icons.rs       # [Windows] SHGetFileInfoW 扩展名/应用高清图标缓存
+│   ├── preview.rs     # [Windows] 异步轻量预览（WIC 图片缩略图、文本片段、目录计数与元数据）
+│   ├── shell_ops.rs   # [Windows] SHOpenWithDialog、剪贴板复制、原生 IContextMenu2/3 与 OLE DoDragDrop 拖出
+│   └── search_wnd/    # [Windows] 基于 FloatingSurface 的居中 Spotlight 浮窗（含隐藏 EDIT 中文 IME 代理）
 ├── deskbox/           # 独立的桌面收纳模块（仅依赖 crate::color / crate::ui / crate::system）
 │   ├── mod.rs         # DeskBoxController 生命周期、配置协调、桌面图标护卫与宿主消息命令分发
 │   ├── config.rs      # DeskBox.toml 持久化配置、BoxKind（自由收纳格/关联文件夹格）与 Tray 动作枚举
@@ -187,8 +208,8 @@ src/
 ```
 
 ### 依赖边界规则
-- **严格单向无环依赖**：`color` → `ui` / `system` → 功能模块（`mediabar`、`monitorbar`、`deskbox`、`taskbar`）→ `tray` → `main`（`tap/` 保持零反向依赖的独立工作区成员）。
-- 独立功能模块（`mediabar`、`monitorbar`、`deskbox`、`taskbar`）**不得依赖 `tray`**，也不得拥有独立消息循环或调用 `PostQuitMessage(0)`；模块内“关闭”动作通过宿主消息异步通知 `tray` 销毁实例并更新配置。
+- **严格单向无环依赖**：`color` → `ui` / `system` → 功能模块（`mediabar`、`monitorbar`、`deskbox`、`file_searcher`、`taskbar`）→ `tray` → `main`（`tap/` 保持零反向依赖的独立工作区成员）。
+- 独立功能模块（`mediabar`、`monitorbar`、`deskbox`、`file_searcher`、`taskbar`）**不得依赖 `tray`**，也不得拥有独立消息循环或调用 `PostQuitMessage(0)`；模块内“关闭”动作通过宿主消息异步通知 `tray` 销毁实例并更新配置。
 - `tray` 仅通过功能模块公开的控制器/配置接口协调启停，不侵入模块内部渲染与业务逻辑。
 
 ---
@@ -224,6 +245,7 @@ cargo check --workspace --tests --target x86_64-pc-windows-msvc
 - 新增非 Win32 逻辑（布局计算、配置解析、物理曲线、色彩/DSP 算法）应保持跨平台可编译并附带单元测试，以便在 Linux 环境通过 `cargo test` 即时验证。
 - 所有 Win32 窗口消息常量（`WM_APP + N`）需在模块内明确命名与分段，避免宿主/菜单/子模块之间产生消息编号冲突：
   - `mediabar`：`WM_APP + 1` .. `WM_APP + 12`（当前已占用 `+1`..`+12`）
-  - `tray`：`WM_APP + 20` .. `WM_APP + 39`（当前已占用 `+20`..`+30`）
+  - `tray`：`WM_APP + 20` .. `WM_APP + 39`（当前已占用 `+20`..`+31`）
   - `monitorbar`：`WM_APP + 40` .. `WM_APP + 55`（当前已占用 `+40`..`+50`）
   - `deskbox`：`WM_APP + 60` .. `WM_APP + 69`（当前已占用 `+60`..`+66`）
+  - `file_searcher`：`WM_APP + 70` .. `WM_APP + 79`（当前已占用 `+70`..`+75`）

@@ -551,6 +551,39 @@ pub(in super::super) unsafe extern "system" fn deskbox_wnd_proc(
             }
             LRESULT(0)
         }
+        windows::Win32::UI::WindowsAndMessaging::WM_DROPFILES => {
+            use windows::Win32::UI::Shell::{DragFinish, DragQueryFileW, HDROP};
+            let hdrop = HDROP(wparam.0 as *mut _);
+            let total = DragQueryFileW(hdrop, u32::MAX, None) as usize;
+            let mut paths = Vec::with_capacity(total.min(512));
+            for i in 0..total.min(512) {
+                let len = DragQueryFileW(hdrop, i as u32, None);
+                if len == 0 {
+                    continue;
+                }
+                let mut buf = vec![0u16; (len as usize) + 1];
+                let copied = DragQueryFileW(hdrop, i as u32, Some(&mut buf)) as usize;
+                if copied > 0 {
+                    let s = String::from_utf16_lossy(&buf[..copied.min(buf.len())]);
+                    if !s.is_empty() {
+                        paths.push(PathBuf::from(s));
+                    }
+                }
+            }
+            DragFinish(hdrop);
+            if !paths.is_empty() {
+                let ctrl_down = GetKeyState(VK_CONTROL.0 as i32) < 0;
+                if let Ok(st) = rc.try_borrow() {
+                    let is_collection = st.spec.kind == BoxKind::Collection;
+                    st.drop_shared.push_drop(crate::deskbox::dnd::DroppedFilesPayload {
+                        paths,
+                        copy: is_collection || ctrl_down,
+                    });
+                    let _ = PostMessageW(hwnd, WM_APP_DESKBOX_DROP, WPARAM(DROP_EVENT_FILES), LPARAM(0));
+                }
+            }
+            LRESULT(0)
+        }
         WM_APP_DESKBOX_DROP => {
             let kind = wparam.0;
             if kind == DROP_EVENT_ENTER || kind == DROP_EVENT_LEAVE {

@@ -1,4 +1,4 @@
-use crate::ui::GlassSurfaceStyle;
+use crate::color::GlassSurfaceStyle;
 use std::sync::atomic::{AtomicU8, Ordering};
 
 static ACTIVE_TASKBAR_SURFACE_STYLE: AtomicU8 =
@@ -410,6 +410,8 @@ pub fn autostart_value_matches_exe(reg_val: &str, exe_path: &str) -> bool {
 #[cfg(windows)]
 mod bar_registry;
 #[cfg(windows)]
+mod elevation;
+#[cfg(windows)]
 mod overlay_guard;
 #[cfg(windows)]
 mod theme;
@@ -418,6 +420,8 @@ mod window_state;
 
 #[cfg(windows)]
 pub use bar_registry::*;
+#[cfg(windows)]
+pub use elevation::*;
 #[cfg(windows)]
 pub use overlay_guard::*;
 #[cfg(windows)]
