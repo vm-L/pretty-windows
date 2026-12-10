@@ -8,7 +8,15 @@ use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromWindow, MONITORI
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32};
 use windows::Win32::System::Threading::{GetCurrentProcessId, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION};
 use windows::Win32::UI::Shell::{SHQueryUserNotificationState, QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN};
-use windows::Win32::UI::WindowsAndMessaging::{GetAncestor, GetClassNameW, GetDesktopWindow, GetForegroundWindow, GetShellWindow, GetTopWindow, GetWindow, GetWindowLongW, GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindowVisible, IsZoomed, SetWindowPos, GA_ROOT, GWL_EXSTYLE, GWL_STYLE, GW_HWNDNEXT, GW_HWNDPREV, GW_OWNER, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, WS_CAPTION, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_THICKFRAME};
+use windows::Win32::UI::WindowsAndMessaging::{
+    FindWindowExW, GetAncestor, GetClassNameW, GetDesktopWindow, GetForegroundWindow,
+    GetLayeredWindowAttributes, GetShellWindow, GetTopWindow, GetWindow, GetWindowLongW,
+    GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, IsZoomed,
+    SetWindowPos, GA_ROOT, GWL_EXSTYLE, GWL_STYLE, GW_HWNDNEXT, GW_HWNDPREV, GW_OWNER,
+    HWND_TOPMOST, LAYERED_WINDOW_ATTRIBUTES_FLAGS, LWA_ALPHA, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOOWNERZORDER, SWP_NOSIZE, WS_CAPTION, WS_EX_LAYERED, WS_EX_NOREDIRECTIONBITMAP,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_THICKFRAME,
+};
 
 /// Exempts a floating taskbar widget from Windows Aero Peek / Show Desktop fade.
 pub fn exclude_from_peek(hwnd: HWND) {
@@ -23,31 +31,20 @@ pub fn exclude_from_peek(hwnd: HWND) {
     }
 }
 
-/// Returns `true` if `hwnd` belongs to Windows desktop shell or modern tray/start/search flyouts.
-pub fn is_shell_or_flyout_window(hwnd: HWND) -> bool {
-    !hwnd.is_invalid() && (is_shell_or_flyout_class(hwnd) || is_shell_flyout_process(hwnd))
-}
-
-fn is_shell_or_flyout_class(hwnd: HWND) -> bool {
+fn window_class_name(hwnd: HWND) -> Option<String> {
     let mut buf = [0u16; 96];
     let len = unsafe { GetClassNameW(hwnd, &mut buf) };
-    if len <= 0 {
-        return false;
-    }
-    let name = String::from_utf16_lossy(&buf[..len as usize]);
-    super::is_shell_or_flyout_class_name(&name)
+    (len > 0).then(|| String::from_utf16_lossy(&buf[..len as usize]))
 }
 
-fn is_shell_flyout_process(hwnd: HWND) -> bool {
+fn window_process_basename(hwnd: HWND) -> Option<String> {
     unsafe {
         let mut pid = 0u32;
         let _ = GetWindowThreadProcessId(hwnd, Some(&mut pid));
         if pid == 0 {
-            return false;
+            return None;
         }
-        let Ok(hproc) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
-            return false;
-        };
+        let hproc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
         let mut buf = [0u16; 512];
         let mut len = buf.len() as u32;
         let ok = QueryFullProcessImageNameW(
@@ -59,11 +56,45 @@ fn is_shell_flyout_process(hwnd: HWND) -> bool {
         .is_ok();
         let _ = CloseHandle(hproc);
         if !ok || len == 0 {
-            return false;
+            return None;
         }
         let path = String::from_utf16_lossy(&buf[..len as usize]);
-        super::is_shell_flyout_process_name(super::extract_exe_basename(&path))
+        Some(super::extract_exe_basename(&path).to_string())
     }
+}
+
+/// Returns `true` if `hwnd` belongs to Windows desktop shell or modern tray/start/search flyouts.
+pub fn is_shell_or_flyout_window(hwnd: HWND) -> bool {
+    if hwnd.is_invalid() {
+        return false;
+    }
+    let class_name = window_class_name(hwnd);
+    if class_name
+        .as_deref()
+        .is_some_and(super::is_shell_or_flyout_class_name)
+    {
+        return true;
+    }
+    let exe_name = window_process_basename(hwnd);
+    super::is_shell_or_flyout_window_identity(
+        class_name.as_deref().unwrap_or(""),
+        exe_name.as_deref(),
+    )
+}
+
+unsafe fn is_taskbar_summoning_shell_window(hwnd: HWND) -> bool {
+    if hwnd.is_invalid() {
+        return false;
+    }
+    let class_name = window_class_name(hwnd);
+    if super::is_taskbar_summoning_shell_window_identity(class_name.as_deref().unwrap_or(""), None) {
+        return true;
+    }
+    let exe_name = window_process_basename(hwnd);
+    super::is_taskbar_summoning_shell_window_identity(
+        class_name.as_deref().unwrap_or(""),
+        exe_name.as_deref(),
+    )
 }
 
 type GetWindowBandFn = unsafe extern "system" fn(HWND, *mut u32) -> BOOL;
@@ -98,14 +129,35 @@ pub(super) fn is_window_above(upper: HWND, lower: HWND) -> bool {
         return false;
     }
     unsafe {
-        let mut cur = lower;
-        for _ in 0..512 {
-            match GetWindow(cur, GW_HWNDPREV) {
+        if !IsWindow(upper).as_bool() || !IsWindow(lower).as_bool() {
+            return false;
+        }
+        if let (Some(ub), Some(lb)) = (window_band(upper), window_band(lower)) {
+            if ub != lb {
+                return ub > lb;
+            }
+        }
+        let mut cur = GetTopWindow(None).unwrap_or_default();
+        for _ in 0..8192 {
+            if cur.is_invalid() {
+                break;
+            }
+            if cur == upper {
+                return true;
+            }
+            if cur == lower {
+                return false;
+            }
+            cur = GetWindow(cur, GW_HWNDNEXT).unwrap_or_default();
+        }
+        let mut walk = lower;
+        for _ in 0..256 {
+            match GetWindow(walk, GW_HWNDPREV) {
                 Ok(prev) if !prev.is_invalid() => {
                     if prev == upper {
                         return true;
                     }
-                    cur = prev;
+                    walk = prev;
                 }
                 _ => break,
             }
@@ -118,83 +170,168 @@ pub(super) fn is_taskbar_above_window(bar_hwnd: HWND, taskbar_hwnd: HWND) -> boo
     is_window_above(taskbar_hwnd, bar_hwnd)
 }
 
-unsafe fn is_window_above_or_equal_check(target: HWND, taskbar_hwnd: HWND) -> bool {
-    is_window_above(target, taskbar_hwnd)
-}
-
-enum FullscreenActive {
-    None,
-    GlobalNotification,
-    Window(HWND),
-}
-
-unsafe fn detect_fullscreen_on_monitor(anchor_hwnd: HWND) -> FullscreenActive {
-    if let Ok(state) = SHQueryUserNotificationState() {
-        if state == QUNS_RUNNING_D3D_FULL_SCREEN || state == QUNS_PRESENTATION_MODE {
-            let fg = GetForegroundWindow();
-            if !fg.is_invalid() {
-                let root = GetAncestor(fg, GA_ROOT);
-                let fg_root = if root.is_invalid() { fg } else { root };
-                let fg_mon = MonitorFromWindow(fg_root, MONITOR_DEFAULTTONEAREST);
-                let anchor_mon = MonitorFromWindow(anchor_hwnd, MONITOR_DEFAULTTONEAREST);
-                if fg_mon != anchor_mon {
-                    return FullscreenActive::None;
-                }
-            }
-            return FullscreenActive::GlobalNotification;
-        }
-    }
-
-    let fg = GetForegroundWindow();
-    if fg.is_invalid() {
-        return FullscreenActive::None;
-    }
-    let root = GetAncestor(fg, GA_ROOT);
-    let target = if root.is_invalid() { fg } else { root };
-
-    if target == anchor_hwnd
-        || target == GetShellWindow()
-        || target == GetDesktopWindow()
-        || !IsWindowVisible(target).as_bool()
-        || IsIconic(target).as_bool()
-    {
-        return FullscreenActive::None;
-    }
-
+unsafe fn is_window_cloaked(hwnd: HWND) -> bool {
     let mut cloaked: u32 = 0;
-    if DwmGetWindowAttribute(
-        target,
+    DwmGetWindowAttribute(
+        hwnd,
         DWMWA_CLOAKED,
         (&mut cloaked as *mut u32).cast(),
         size_of::<u32>() as u32,
     )
     .is_ok()
         && cloaked != 0
-    {
-        return FullscreenActive::None;
-    }
+}
 
-    if is_shell_or_flyout_class(target) || is_shell_flyout_process(target) {
-        return FullscreenActive::None;
+unsafe fn is_zero_alpha_layered_window(hwnd: HWND, ex_style: u32) -> bool {
+    if (ex_style & WS_EX_LAYERED.0) == 0 || (ex_style & WS_EX_NOREDIRECTIONBITMAP.0) != 0 {
+        return false;
+    }
+    let mut alpha = 255u8;
+    let mut flags = LAYERED_WINDOW_ATTRIBUTES_FLAGS::default();
+    GetLayeredWindowAttributes(hwnd, None, Some(&mut alpha), Some(&mut flags)).is_ok()
+        && (flags & LWA_ALPHA) == LWA_ALPHA
+        && alpha == 0
+}
+
+unsafe fn query_window_rects(hwnd: HWND) -> Option<([i32; 4], Option<[i32; 4]>)> {
+    let mut ext_rect = RECT::default();
+    let ext = DwmGetWindowAttribute(
+        hwnd,
+        DWMWA_EXTENDED_FRAME_BOUNDS,
+        (&mut ext_rect as *mut RECT).cast(),
+        size_of::<RECT>() as u32,
+    )
+    .is_ok()
+    .then_some([
+        ext_rect.left,
+        ext_rect.top,
+        ext_rect.right,
+        ext_rect.bottom,
+    ]);
+    let mut win_rect = RECT::default();
+    if GetWindowRect(hwnd, &mut win_rect).is_ok() {
+        Some((
+            [
+                win_rect.left,
+                win_rect.top,
+                win_rect.right,
+                win_rect.bottom,
+            ],
+            ext,
+        ))
+    } else {
+        ext.map(|e| (e, Some(e)))
+    }
+}
+
+unsafe fn find_visible_taskbar_on_monitor(
+    mon: windows::Win32::Graphics::Gdi::HMONITOR,
+) -> Option<HWND> {
+    for cls in [w!("Shell_TrayWnd"), w!("Shell_SecondaryTrayWnd")] {
+        let mut prev = HWND::default();
+        for _ in 0..32 {
+            let Ok(hwnd) = FindWindowExW(None, prev, cls, None) else {
+                break;
+            };
+            if hwnd.is_invalid() || hwnd == prev {
+                break;
+            }
+            prev = hwnd;
+            if IsWindowVisible(hwnd).as_bool()
+                && MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) == mon
+            {
+                return Some(hwnd);
+            }
+        }
+    }
+    None
+}
+
+unsafe fn window_covers_monitor_as_fullscreen(
+    target: HWND,
+    anchor_mon: windows::Win32::Graphics::Gdi::HMONITOR,
+    mon_rect: &MONITORINFO,
+) -> bool {
+    if target.is_invalid()
+        || target == GetShellWindow()
+        || target == GetDesktopWindow()
+        || !IsWindowVisible(target).as_bool()
+        || IsIconic(target).as_bool()
+        || is_window_cloaked(target)
+        || is_shell_or_flyout_window(target)
+    {
+        return false;
     }
 
     let ex_style = GetWindowLongW(target, GWL_EXSTYLE) as u32;
-    if (ex_style & (WS_EX_TOOLWINDOW.0 | WS_EX_TRANSPARENT.0)) != 0 {
-        return FullscreenActive::None;
+    if (ex_style & (WS_EX_TOOLWINDOW.0 | WS_EX_TRANSPARENT.0)) != 0
+        || is_zero_alpha_layered_window(target, ex_style)
+    {
+        return false;
     }
 
     if let Ok(owner) = GetWindow(target, GW_OWNER) {
-        if !owner.is_invalid()
-            && (is_shell_or_flyout_class(owner) || is_shell_flyout_process(owner))
-        {
-            return FullscreenActive::None;
+        if !owner.is_invalid() && is_shell_or_flyout_window(owner) {
+            return false;
         }
     }
 
+    if MonitorFromWindow(target, MONITOR_DEFAULTTONEAREST) != anchor_mon {
+        return false;
+    }
+
+    // Ordinary maximized desktop windows only match `rcMonitor` when the taskbar auto-hides (`rcWork == rcMonitor`).
+    let style = GetWindowLongW(target, GWL_STYLE) as u32;
+    let is_normal_maximized = mon_rect.rcWork == mon_rect.rcMonitor
+        && IsZoomed(target).as_bool()
+        && (style & WS_CAPTION.0) == WS_CAPTION.0
+        && (style & WS_THICKFRAME.0) != 0;
+    if is_normal_maximized {
+        return false;
+    }
+
+    let Some((win_rect, ext_rect)) = query_window_rects(target) else {
+        return false;
+    };
+    let mon_arr = [
+        mon_rect.rcMonitor.left,
+        mon_rect.rcMonitor.top,
+        mon_rect.rcMonitor.right,
+        mon_rect.rcMonitor.bottom,
+    ];
+    super::window_bounds_cover_monitor(win_rect, ext_rect, mon_arr)
+}
+
+unsafe fn detect_fullscreen_on_monitor(anchor_hwnd: HWND) -> bool {
     let anchor_mon = MonitorFromWindow(anchor_hwnd, MONITOR_DEFAULTTONEAREST);
-    let fg_mon = MonitorFromWindow(target, MONITOR_DEFAULTTONEAREST);
-    if anchor_mon != fg_mon {
-        return FullscreenActive::None;
+    if let Some(tb_hwnd) = find_visible_taskbar_on_monitor(anchor_mon) {
+        if is_fullscreen_occluding_taskbar(tb_hwnd) {
+            return true;
+        }
+    }
+
+    if let Ok(state) = SHQueryUserNotificationState() {
+        if state == QUNS_RUNNING_D3D_FULL_SCREEN || state == QUNS_PRESENTATION_MODE {
+            let fg = GetForegroundWindow();
+            if fg.is_invalid() {
+                return true;
+            }
+            let root = GetAncestor(fg, GA_ROOT);
+            let fg_root = if root.is_invalid() { fg } else { root };
+            if MonitorFromWindow(fg_root, MONITOR_DEFAULTTONEAREST) == anchor_mon {
+                return true;
+            }
+        }
+    }
+
+    let fg = GetForegroundWindow();
+    if fg.is_invalid() {
+        return false;
+    }
+    let root = GetAncestor(fg, GA_ROOT);
+    let target = if root.is_invalid() { fg } else { root };
+    if target == anchor_hwnd {
+        return false;
     }
 
     let mut mi = MONITORINFO {
@@ -202,41 +339,28 @@ unsafe fn detect_fullscreen_on_monitor(anchor_hwnd: HWND) -> FullscreenActive {
         ..Default::default()
     };
     if !GetMonitorInfoW(anchor_mon, &mut mi).as_bool() {
-        return FullscreenActive::None;
+        return false;
     }
 
-    // Ordinary maximized desktop windows (titled + resizable) can span `rcMonitor` when the
-    // Windows taskbar has auto-hide enabled; do not misclassify them as fullscreen.
-    let style = GetWindowLongW(target, GWL_STYLE) as u32;
-    let is_normal_maximized = IsZoomed(target).as_bool()
-        && (style & WS_CAPTION.0) == WS_CAPTION.0
-        && (style & WS_THICKFRAME.0) != 0;
-    if is_normal_maximized {
-        return FullscreenActive::None;
+    if window_covers_monitor_as_fullscreen(target, anchor_mon, &mi) {
+        return true;
     }
-
-    let mut fg_rect = RECT::default();
-    let got_dwm = DwmGetWindowAttribute(
-        target,
-        DWMWA_EXTENDED_FRAME_BOUNDS,
-        (&mut fg_rect as *mut RECT).cast(),
-        size_of::<RECT>() as u32,
-    )
-    .is_ok();
-    if !got_dwm && GetWindowRect(target, &mut fg_rect).is_err() {
-        return FullscreenActive::None;
+    if let Ok(owner) = GetWindow(target, GW_OWNER) {
+        if !owner.is_invalid() && owner != anchor_hwnd {
+            let owner_root = GetAncestor(owner, GA_ROOT);
+            let owner_target = if owner_root.is_invalid() {
+                owner
+            } else {
+                owner_root
+            };
+            if owner_target != anchor_hwnd
+                && window_covers_monitor_as_fullscreen(owner_target, anchor_mon, &mi)
+            {
+                return true;
+            }
+        }
     }
-    // Allow ±1px rounding tolerance for borderless fullscreen games on fractional DPI scales
-    // (125%/150%/175%); ordinary maximized windows above a visible taskbar remain ~40-48px shorter.
-    let covers_monitor = fg_rect.left <= mi.rcMonitor.left + 1
-        && fg_rect.top <= mi.rcMonitor.top + 1
-        && fg_rect.right >= mi.rcMonitor.right - 1
-        && fg_rect.bottom >= mi.rcMonitor.bottom - 1;
-    if covers_monitor {
-        FullscreenActive::Window(target)
-    } else {
-        FullscreenActive::None
-    }
+    false
 }
 
 /// Returns `true` when the active session is in exclusive D3D fullscreen or presentation mode
@@ -256,25 +380,140 @@ pub fn is_exclusive_fullscreen_or_presentation() -> bool {
 /// Returns `true` when an exclusive fullscreen, presentation-mode, or borderless fullscreen
 /// (fullscreen-windowed) foreground window covers `anchor_hwnd`'s monitor.
 pub fn is_fullscreen_active_on_monitor(anchor_hwnd: HWND) -> bool {
-    unsafe { !matches!(detect_fullscreen_on_monitor(anchor_hwnd), FullscreenActive::None) }
+    unsafe { detect_fullscreen_on_monitor(anchor_hwnd) }
 }
 
 /// Detects whether a genuine fullscreen/presentation window is currently occluding `taskbar_hwnd`.
 ///
 /// Desktop surfaces (`Progman`/`WorkerW`), system shell flyouts (Quick Settings, Start Menu,
-/// Search, TextInputHost, `Windows.UI.Core.CoreWindow`), DWM-cloaked/minimized windows, and
-/// windows sitting below `taskbar_hwnd` in Z-order (such as after `Win+D`) do not count.
+/// Search, TextInputHost, Explorer-hosted `CoreWindow`), DWM-cloaked/minimized/zero-alpha windows,
+/// and windows ordered below `taskbar_hwnd` in Z-order (such as after `Win+D`) do not count.
 pub fn is_fullscreen_occluding_taskbar(taskbar_hwnd: HWND) -> bool {
     unsafe {
-        match detect_fullscreen_on_monitor(taskbar_hwnd) {
-            FullscreenActive::None => false,
-            FullscreenActive::GlobalNotification => true,
-            // If `taskbar_hwnd` sits above `target` in Z-order (e.g. `Win+D` or desktop companion),
-            // the taskbar is visible and not occluded.
-            FullscreenActive::Window(target) => {
-                is_window_above_or_equal_check(target, taskbar_hwnd)
+        if taskbar_hwnd.is_invalid()
+            || !IsWindowVisible(taskbar_hwnd).as_bool()
+            || is_window_cloaked(taskbar_hwnd)
+        {
+            return true;
+        }
+
+        let tb_mon = MonitorFromWindow(taskbar_hwnd, MONITOR_DEFAULTTONEAREST);
+        let tb_band = window_band(taskbar_hwnd);
+        let tb_is_topmost =
+            (GetWindowLongW(taskbar_hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0) != 0;
+        let my_pid = GetCurrentProcessId();
+
+        let fg = GetForegroundWindow();
+        if !fg.is_invalid() {
+            let root = GetAncestor(fg, GA_ROOT);
+            let fg_root = if root.is_invalid() { fg } else { root };
+            if IsWindowVisible(fg_root).as_bool()
+                && !IsIconic(fg_root).as_bool()
+                && !is_window_cloaked(fg_root)
+                && MonitorFromWindow(fg_root, MONITOR_DEFAULTTONEAREST) == tb_mon
+                && is_taskbar_summoning_shell_window(fg_root)
+            {
+                return false;
             }
         }
+
+        if let Ok(state) = SHQueryUserNotificationState() {
+            if state == QUNS_RUNNING_D3D_FULL_SCREEN || state == QUNS_PRESENTATION_MODE {
+                if fg.is_invalid() {
+                    if tb_band.unwrap_or(1) <= 1 && !tb_is_topmost {
+                        return true;
+                    }
+                } else {
+                    let root = GetAncestor(fg, GA_ROOT);
+                    let fg_root = if root.is_invalid() { fg } else { root };
+                    let mut fg_pid = 0u32;
+                    let _ = GetWindowThreadProcessId(fg_root, Some(&mut fg_pid));
+                    if fg_pid != 0
+                        && fg_pid != my_pid
+                        && !IsIconic(fg_root).as_bool()
+                        && !is_window_cloaked(fg_root)
+                        && !is_shell_or_flyout_window(fg_root)
+                        && MonitorFromWindow(fg_root, MONITOR_DEFAULTTONEAREST) == tb_mon
+                        && !is_window_above(taskbar_hwnd, fg_root)
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+
+        let mut mi = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if !GetMonitorInfoW(tb_mon, &mut mi).as_bool() {
+            return false;
+        }
+        let mut tb_rect = RECT::default();
+        if GetWindowRect(taskbar_hwnd, &mut tb_rect).is_err() {
+            return false;
+        }
+        let mon_arr = [
+            mi.rcMonitor.left,
+            mi.rcMonitor.top,
+            mi.rcMonitor.right,
+            mi.rcMonitor.bottom,
+        ];
+        let tb_arr = [tb_rect.left, tb_rect.top, tb_rect.right, tb_rect.bottom];
+        let shell_wnd = GetShellWindow();
+        let desktop_wnd = GetDesktopWindow();
+
+        let mut cur = GetTopWindow(None).unwrap_or_default();
+        for _ in 0..8192 {
+            if cur.is_invalid() || cur == taskbar_hwnd {
+                break;
+            }
+            let same_or_higher_band = match (window_band(cur), tb_band) {
+                (Some(cb), Some(tb)) => cb >= tb,
+                _ => true,
+            };
+            if same_or_higher_band
+                && IsWindowVisible(cur).as_bool()
+                && !IsIconic(cur).as_bool()
+                && cur != shell_wnd
+                && cur != desktop_wnd
+            {
+                let ex_style = GetWindowLongW(cur, GWL_EXSTYLE) as u32;
+                if (ex_style & WS_EX_TRANSPARENT.0) == 0
+                    && !is_zero_alpha_layered_window(cur, ex_style)
+                    && !is_window_cloaked(cur)
+                {
+                    let mut pid = 0u32;
+                    let _ = GetWindowThreadProcessId(cur, Some(&mut pid));
+                    let skip_owner = GetWindow(cur, GW_OWNER).ok().is_some_and(|owner| {
+                        !owner.is_invalid() && is_shell_or_flyout_window(owner)
+                    });
+                    if pid != 0
+                        && pid != my_pid
+                        && !is_shell_or_flyout_window(cur)
+                        && !skip_owner
+                    {
+                        if let Some((win_rect, ext_rect)) = query_window_rects(cur) {
+                            let same_mon =
+                                MonitorFromWindow(cur, MONITOR_DEFAULTTONEAREST) == tb_mon;
+                            if super::window_bounds_occlude_taskbar(
+                                win_rect,
+                                ext_rect,
+                                mon_arr,
+                                tb_arr,
+                                tb_is_topmost,
+                                same_mon,
+                            ) {
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+            cur = GetWindow(cur, GW_HWNDNEXT).unwrap_or_default();
+        }
+
+        false
     }
 }
 
@@ -306,8 +545,7 @@ unsafe fn is_external_topmost_window_intersecting(
     let _ = GetWindowThreadProcessId(cur, Some(&mut pid));
     if pid == 0
         || pid == my_pid
-        || is_shell_or_flyout_class(cur)
-        || is_shell_flyout_process(cur)
+        || is_shell_or_flyout_window(cur)
     {
         return false;
     }
@@ -414,7 +652,10 @@ pub fn ensure_window_above_taskbar(bar_hwnd: HWND, taskbar_hwnd: HWND) {
         if matches!((bar_band, tb_band), (Some(bb), Some(tb)) if tb > bb) {
             let is_topmost =
                 (GetWindowLongW(bar_hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0) != 0;
-            if is_topmost && !is_any_backdrop_above(bar_hwnd) {
+            if is_topmost
+                && !is_any_backdrop_above(bar_hwnd)
+                && !is_occluded_by_same_band_topmost(bar_hwnd)
+            {
                 return;
             }
             let _ = SetWindowPos(
@@ -506,7 +747,7 @@ pub fn is_occluded_by_same_band_topmost(hwnd: HWND) -> bool {
         return false;
     }
     let mut cur = hwnd;
-    for _ in 0..32 {
+    for _ in 0..256 {
         let Ok(prev) = (unsafe { GetWindow(cur, GW_HWNDPREV) }) else {
             break;
         };
@@ -533,6 +774,12 @@ pub fn is_occluded_by_same_band_topmost(hwnd: HWND) -> bool {
         }
         let ex = unsafe { GetWindowLongW(cur, GWL_EXSTYLE) as u32 };
         if (ex & WS_EX_TOPMOST.0) == 0 {
+            continue;
+        }
+        if (ex & WS_EX_TRANSPARENT.0) != 0
+            || unsafe { is_zero_alpha_layered_window(cur, ex) }
+            || is_shell_or_flyout_window(cur)
+        {
             continue;
         }
         if window_band(cur) != my_band {

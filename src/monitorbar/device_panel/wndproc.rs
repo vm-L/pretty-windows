@@ -161,12 +161,6 @@ pub(super) unsafe extern "system" fn device_panel_wnd_proc(
                     let dt_flow = raw_dt.clamp(0.001, 0.1);
                     let dt_anim = raw_dt.clamp(0.001, 0.028);
                     state.flow_phase += f64::from(dt_flow);
-                    if state.devices_snap.scanning {
-                        state.refresh_spin_rad =
-                            (state.refresh_spin_rad + dt_anim * 5.2) % std::f32::consts::TAU;
-                    } else {
-                        state.refresh_spin_rad = 0.0;
-                    }
                     if state.advance_animations(dt_anim) {
                         true
                     } else {
@@ -275,7 +269,7 @@ pub(super) unsafe extern "system" fn device_panel_wnd_proc(
         WM_LBUTTONUP => {
             let x = ((lparam.0 & 0xFFFF) as i16) as f32;
             let y = (((lparam.0 >> 16) & 0xFFFF) as i16) as f32;
-            let action = if let Ok(mut state) = rc.try_borrow_mut() {
+            let action = if let Ok(state) = rc.try_borrow() {
                 if state.anim_phase == PopupAnimPhase::Closing {
                     return LRESULT(0);
                 }
@@ -284,13 +278,6 @@ pub(super) unsafe extern "system" fn device_panel_wnd_proc(
                     PanelClickOutcome::Close
                 } else {
                     match layout.hit_test(x, y) {
-                        DevicePanelHitZone::RefreshBtn => {
-                            state.devices.request_refresh();
-                            state.devices_snap.scanning = true;
-                            state.sync_timer_rate();
-                            let _ = state.render();
-                            PanelClickOutcome::None
-                        }
                         DevicePanelHitZone::Card(idx) => {
                             let just_finished_same = state
                                 .devices_snap

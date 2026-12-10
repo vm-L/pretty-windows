@@ -114,3 +114,25 @@ pub fn notify_peer_taskbar_bar_resync(slot: super::TaskbarBarSlot) {
         }
     }
 }
+
+/// Asynchronously notifies all registered taskbar bars (`MediaBar`, `MonitorBar`) to resync.
+pub fn notify_all_taskbar_bars_resync() {
+    let targets: Vec<(HWND, u32)> = {
+        let guard = match taskbar_bar_registry().lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        guard
+            .iter()
+            .filter(|entry| entry.hwnd_raw != 0 && entry.resync_msg != 0)
+            .map(|entry| (HWND(entry.hwnd_raw as *mut core::ffi::c_void), entry.resync_msg))
+            .collect()
+    };
+    for (hwnd, msg) in targets {
+        unsafe {
+            if IsWindow(hwnd).as_bool() {
+                let _ = PostMessageW(hwnd, msg, WPARAM(0), LPARAM(0));
+            }
+        }
+    }
+}

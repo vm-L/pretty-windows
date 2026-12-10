@@ -33,7 +33,7 @@ pub struct TaskbarState {
 pub fn query_taskbar_state() -> Option<TaskbarState> {
     unsafe {
         let taskbar_hwnd = FindWindowW(w!("Shell_TrayWnd"), None).ok()?;
-        if taskbar_hwnd.0.is_null() {
+        if taskbar_hwnd.0.is_null() || !IsWindowVisible(taskbar_hwnd).as_bool() {
             return None;
         }
         let mut tray_rect = RECT::default();
@@ -73,7 +73,7 @@ pub fn query_taskbar_state() -> Option<TaskbarState> {
             ..Default::default()
         };
         let auto_hide_hidden = if auto_hide_enabled && GetMonitorInfoW(mon, &mut mi).as_bool() {
-            tray_rect.top >= mi.rcMonitor.bottom - 2
+            tray_rect.top >= mi.rcMonitor.bottom - 4
         } else {
             false
         };

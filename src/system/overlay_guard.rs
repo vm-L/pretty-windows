@@ -16,10 +16,12 @@ struct TaskbarOverlayGuard {
     in_callback: bool,
     global_fg_hook: HWINEVENTHOOK,
     global_min_hook: HWINEVENTHOOK,
+    global_cloak_hook: HWINEVENTHOOK,
     taskbar_capture_hook: HWINEVENTHOOK,
     taskbar_reorder_hook: HWINEVENTHOOK,
     bound_tb_pid: u32,
     bound_tb_tid: u32,
+    last_fullscreen_occluded: bool,
 }
 
 impl TaskbarOverlayGuard {
@@ -47,6 +49,10 @@ impl TaskbarOverlayGuard {
             if !self.global_min_hook.is_invalid() {
                 let _ = UnhookWinEvent(self.global_min_hook);
                 self.global_min_hook = HWINEVENTHOOK::default();
+            }
+            if !self.global_cloak_hook.is_invalid() {
+                let _ = UnhookWinEvent(self.global_cloak_hook);
+                self.global_cloak_hook = HWINEVENTHOOK::default();
             }
         }
         self.unhook_taskbar_specific();
@@ -118,6 +124,17 @@ impl TaskbarOverlayGuard {
                     flags,
                 );
             }
+            if self.global_cloak_hook.is_invalid() {
+                self.global_cloak_hook = SetWinEventHook(
+                    EVENT_OBJECT_CLOAKED,
+                    EVENT_OBJECT_UNCLOAKED,
+                    HMODULE::default(),
+                    Some(taskbar_zorder_win_event_proc),
+                    0,
+                    0,
+                    flags,
+                );
+            }
         }
         if let Ok(tb_hwnd) = unsafe { FindWindowW(w!("Shell_TrayWnd"), None) } {
             if !tb_hwnd.is_invalid() {
@@ -182,11 +199,30 @@ unsafe extern "system" fn taskbar_zorder_win_event_proc(
     }
 
     let tb_band = window_band(tb_hwnd);
-    let any_below = widgets
+    let occluded = is_fullscreen_occluding_taskbar(tb_hwnd);
+    let any_visible = widgets
         .iter()
         .copied()
-        .any(|w| IsWindowVisible(w).as_bool() && is_taskbar_above_window(w, tb_hwnd));
-    if any_below && !is_fullscreen_occluding_taskbar(tb_hwnd) {
+        .any(|w| IsWindowVisible(w).as_bool());
+    let prev_occluded = OVERLAY_GUARD.with(|cell| {
+        cell.try_borrow_mut()
+            .map(|mut guard| {
+                let prev = guard.last_fullscreen_occluded;
+                guard.last_fullscreen_occluded = occluded;
+                prev
+            })
+            .unwrap_or(occluded)
+    });
+    if occluded != prev_occluded || (occluded && any_visible) {
+        super::notify_all_taskbar_bars_resync();
+    }
+
+    let any_below = !occluded
+        && widgets
+            .iter()
+            .copied()
+            .any(|w| IsWindowVisible(w).as_bool() && is_taskbar_above_window(w, tb_hwnd));
+    if any_below {
         for w in widgets {
             if !IsWindowVisible(w).as_bool() {
                 continue;
@@ -510,16 +546,19 @@ unsafe extern "system" fn overflow_win_event_proc(
             | "Xaml_WindowedPopupClass"
             | "Windows.UI.Core.CoreWindow"
             | "ControlCenterWindow"
-    ) && !OVERFLOW_NOTIFY_PENDING.swap(true, WinOrdering::AcqRel)
-        && PostMessageW(
-            HWND(target_raw as *mut core::ffi::c_void),
-            notify_msg,
-            WPARAM(0),
-            LPARAM(0),
-        )
-        .is_err()
-    {
-        OVERFLOW_NOTIFY_PENDING.store(false, WinOrdering::Release);
+    ) {
+        super::notify_all_taskbar_bars_resync();
+        if !OVERFLOW_NOTIFY_PENDING.swap(true, WinOrdering::AcqRel)
+            && PostMessageW(
+                HWND(target_raw as *mut core::ffi::c_void),
+                notify_msg,
+                WPARAM(0),
+                LPARAM(0),
+            )
+            .is_err()
+        {
+            OVERFLOW_NOTIFY_PENDING.store(false, WinOrdering::Release);
+        }
     }
 }
 

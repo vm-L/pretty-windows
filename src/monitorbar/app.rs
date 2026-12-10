@@ -52,7 +52,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SetWindowPos, ShowWindow, UnregisterDeviceNotification, CS_HREDRAW, CS_VREDRAW,
     DBT_DEVTYP_DEVICEINTERFACE, DEVICE_NOTIFY_WINDOW_HANDLE, DEV_BROADCAST_DEVICEINTERFACE_W,
     GWLP_USERDATA, HCURSOR, HDEVNOTIFY, HICON, HWND_TOPMOST, IDC_ARROW, MA_NOACTIVATE, SC_MINIMIZE,
-    SWP_NOACTIVATE, SW_HIDE, SW_SHOWNA, WM_CAPTURECHANGED, WM_CONTEXTMENU, WM_DESTROY,
+    SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_NOSENDCHANGING, SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNA,
+    WM_CAPTURECHANGED, WM_CONTEXTMENU, WM_DESTROY,
     WM_DEVICECHANGE, WM_DPICHANGED, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE,
     WM_POWERBROADCAST, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETTINGCHANGE, WM_SYSCOMMAND,
     WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
@@ -388,7 +389,7 @@ impl AppState {
 
         if should_hide {
             update_taskbar_bar_bounds(TaskbarBarSlot::MonitorBar, None);
-            if !self.hidden_by_guard {
+            if !self.hidden_by_guard || unsafe { IsWindowVisible(self.hwnd).as_bool() } {
                 self.hidden_by_guard = true;
                 self.popup.hide_immediately();
                 self.device_panel.hide_immediately();
@@ -445,6 +446,10 @@ impl AppState {
 
         unsafe {
             if changed_geom || was_hidden || os_hidden {
+                let mut swp_flags = SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOSENDCHANGING;
+                if was_hidden || os_hidden {
+                    swp_flags |= SWP_SHOWWINDOW;
+                }
                 let _ = SetWindowPos(
                     self.hwnd,
                     HWND_TOPMOST,
@@ -452,14 +457,13 @@ impl AppState {
                     y,
                     w,
                     h,
-                    SWP_NOACTIVATE,
+                    swp_flags,
                 );
-            } else {
-                ensure_above_taskbar(self.hwnd, tb.taskbar_hwnd);
             }
             if was_hidden || os_hidden {
                 let _ = ShowWindow(self.hwnd, SW_SHOWNA);
             }
+            ensure_above_taskbar(self.hwnd, tb.taskbar_hwnd);
         }
 
         if force_render || was_hidden || os_hidden || changed_geom || changed_theme {

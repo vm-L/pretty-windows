@@ -21,6 +21,10 @@ use std::collections::HashMap;
 /// Duration (5 minutes) to retain a wireless device's last valid reading while sleeping.
 pub const SLEEP_RETENTION_MS: u64 = 300_000;
 
+/// Brief silence window (15 seconds) before a cached 2.4G wireless device switches to `Sleeping`,
+/// preventing status flicker if a single 1-second HID poll times out.
+pub const TRANSIENT_SILENCE_MS: u64 = 15_000;
+
 /// Low-battery warning threshold (inclusive).
 pub const LOW_BATTERY_THRESHOLD: u8 = 20;
 
@@ -668,17 +672,20 @@ impl DeviceAggregator {
         self.cache
             .retain(|_, cached| now_ms.saturating_sub(cached.updated_ms) <= SLEEP_RETENTION_MS);
 
-        // Keep recently-sleeping 2.4G devices visible if they went silent temporarily.
+        // Keep recently-seen 2.4G devices in memory if they miss a fast poll or enter sleep.
         for (id, cached) in &self.cache {
             if live_ids.contains_key(id) {
                 continue;
             }
+            let age_ms = now_ms.saturating_sub(cached.updated_ms);
             if cached.transport == TransportKind::Dongle24G
-                && cached.power_state == PowerState::Sleeping
-                && now_ms.saturating_sub(cached.updated_ms) <= SLEEP_RETENTION_MS
+                && (cached.battery_percent.is_some() || cached.power_state == PowerState::Sleeping)
+                && age_ms <= SLEEP_RETENTION_MS
             {
                 let mut kept = cached.clone();
-                kept.power_state = PowerState::Sleeping;
+                if age_ms > TRANSIENT_SILENCE_MS || cached.power_state == PowerState::Sleeping {
+                    kept.power_state = PowerState::Sleeping;
+                }
                 merged.push(kept);
             }
         }
@@ -696,6 +703,20 @@ impl DeviceAggregator {
 
         merged
     }
+}
+
+/// Returns `true` when two device lists present identical UI state (ignoring `updated_ms`).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn devices_display_equal(a: &[DeviceInfo], b: &[DeviceInfo]) -> bool {
+    a.len() == b.len()
+        && a.iter().zip(b.iter()).all(|(x, y)| {
+            x.id == y.id
+                && x.name == y.name
+                && x.kind == y.kind
+                && x.transport == y.transport
+                && x.power_state == y.power_state
+                && x.battery_percent == y.battery_percent
+        })
 }
 
 fn should_replace(existing: &DeviceInfo, incoming: &DeviceInfo) -> bool {
@@ -976,6 +997,38 @@ mod tests {
         assert_eq!(list.len(), 1);
         assert_eq!(list[0].battery_percent, Some(55));
         assert_eq!(list[0].power_state, PowerState::Sleeping);
+    }
+
+    #[test]
+    fn retains_24g_device_in_memory_across_transient_poll_miss_and_sleep() {
+        let mut agg = DeviceAggregator::new();
+        let active = DeviceInfo {
+            updated_ms: 10_000,
+            ..sample(
+                "oem:3554:fa09",
+                "无线键盘",
+                DeviceKind::Keyboard,
+                TransportKind::Dongle24G,
+                Some(82),
+                PowerState::Discharging,
+            )
+        };
+        let initial = agg.merge(vec![active], 10_000);
+        assert_eq!(initial.len(), 1);
+
+        // 1 second later: transient HID timeout returns empty fresh list -> keep cached reading without flickering
+        let after_1s = agg.merge(Vec::new(), 11_000);
+        assert_eq!(after_1s.len(), 1);
+        assert_eq!(after_1s[0].battery_percent, Some(82));
+        assert_eq!(after_1s[0].power_state, PowerState::Discharging);
+        assert!(devices_display_equal(&initial, &after_1s));
+
+        // 20 seconds later: still silent -> keep cached battery but transition to Sleeping
+        let after_20s = agg.merge(Vec::new(), 30_000);
+        assert_eq!(after_20s.len(), 1);
+        assert_eq!(after_20s[0].battery_percent, Some(82));
+        assert_eq!(after_20s[0].power_state, PowerState::Sleeping);
+        assert!(!devices_display_equal(&initial, &after_20s));
     }
 
     #[test]

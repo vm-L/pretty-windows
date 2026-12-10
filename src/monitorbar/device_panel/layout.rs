@@ -16,7 +16,6 @@ pub const EMPTY_STATE_H_DIP: f32 = 68.0;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DevicePanelHitZone {
     None,
-    RefreshBtn,
     Card(usize),
 }
 
@@ -37,7 +36,6 @@ pub struct DevicePanelLayout {
     pub win_h: i32,
     pub card_rect: RectF,
     pub title_rect: RectF,
-    pub refresh_btn_rect: RectF,
     pub card_rects: Vec<(usize, RectF)>,
     pub empty_rect: Option<RectF>,
     pub scrollbar_thumb: Option<RectF>,
@@ -77,10 +75,7 @@ impl DevicePanelLayout {
         let x1 = card_rect.right - inner;
         let mut y = card_rect.top + inner;
 
-        let btn_size = 26.0 * s;
-        let btn_y = y + (header_h - btn_size) * 0.5;
-        let refresh_btn_rect = RectF::new(x1 - btn_size, btn_y, x1, btn_y + btn_size);
-        let title_rect = RectF::new(x0 + 4.0 * s, y, refresh_btn_rect.left - 8.0 * s, y + header_h);
+        let title_rect = RectF::new(x0 + 4.0 * s, y, x1 - 4.0 * s, y + header_h);
         y += header_h + header_gap;
 
         let has_scrollbar = total_items > MAX_VISIBLE_CARDS;
@@ -128,7 +123,6 @@ impl DevicePanelLayout {
             win_h,
             card_rect,
             title_rect,
-            refresh_btn_rect,
             card_rects,
             empty_rect,
             scrollbar_thumb,
@@ -140,9 +134,6 @@ impl DevicePanelLayout {
     pub fn hit_test(&self, x: f32, y: f32) -> DevicePanelHitZone {
         if !self.card_rect.contains(x, y) {
             return DevicePanelHitZone::None;
-        }
-        if self.refresh_btn_rect.contains(x, y) {
-            return DevicePanelHitZone::RefreshBtn;
         }
         for &(idx, r) in &self.card_rects {
             if r.contains(x, y) {
@@ -199,12 +190,13 @@ mod tests {
         assert!(l.card_rects.is_empty());
         assert!(l.empty_rect.is_some());
         assert!(l.scrollbar_thumb.is_none());
+        assert!(l.title_rect.width() > 200.0);
         assert_eq!(
             l.hit_test(
-                (l.refresh_btn_rect.left + l.refresh_btn_rect.right) * 0.5,
-                (l.refresh_btn_rect.top + l.refresh_btn_rect.bottom) * 0.5
+                (l.title_rect.left + l.title_rect.right) * 0.5,
+                (l.title_rect.top + l.title_rect.bottom) * 0.5
             ),
-            DevicePanelHitZone::RefreshBtn
+            DevicePanelHitZone::None
         );
     }
 

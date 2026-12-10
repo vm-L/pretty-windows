@@ -21,8 +21,8 @@ pub(crate) fn extract_exe_basename(path: &str) -> &str {
     path.rsplit(['\\', '/']).next().unwrap_or(path).trim()
 }
 
-/// Returns `true` if `class_name` belongs to Windows desktop surfaces or modern shell flyouts
-/// (Start, Quick Settings, Search, System Tray overflow, Input switcher, etc.).
+/// Returns `true` if `class_name` unconditionally belongs to Windows desktop surfaces or
+/// modern shell flyouts (Start, Quick Settings, Search, System Tray overflow, Input switcher, etc.).
 pub(crate) fn is_shell_or_flyout_class_name(class_name: &str) -> bool {
     matches!(
         class_name,
@@ -33,9 +33,11 @@ pub(crate) fn is_shell_or_flyout_class_name(class_name: &str) -> bool {
             | "ControlCenterWindow"
             | "TopLevelWindowForOverflowXamlIsland"
             | "XamlExplorerHostIslandWindow"
+            | "XamlExplorerHostIslandWindow_WASDK"
             | "NotifyIconOverflowWindow"
             | "Shell_InputSwitchTopLevelWindow"
-            | "Windows.UI.Core.CoreWindow"
+            | "MultitaskingViewFrame"
+            | "ForegroundStaging"
             | "Windows.UI.Input.InputSite.WindowClass"
     )
 }
@@ -53,6 +55,53 @@ pub(crate) fn is_shell_flyout_process_name(exe_name: &str) -> bool {
         || name.eq_ignore_ascii_case("searchapp.exe")
         || name.eq_ignore_ascii_case("textinputhost.exe")
         || name.eq_ignore_ascii_case("widgets.exe")
+        || name.eq_ignore_ascii_case("lockapp.exe")
+}
+
+/// Identifies whether a window belongs to desktop/shell/system flyouts given its class name
+/// and optional executable basename. Leaves `Windows.UI.Core.CoreWindow` UWP apps unexcluded
+/// unless hosted by `explorer.exe`.
+pub(crate) fn is_shell_or_flyout_window_identity(
+    class_name: &str,
+    exe_name: Option<&str>,
+) -> bool {
+    if is_shell_or_flyout_class_name(class_name) {
+        return true;
+    }
+    if exe_name.is_some_and(is_shell_flyout_process_name) {
+        return true;
+    }
+    class_name == "Windows.UI.Core.CoreWindow"
+        && exe_name.is_some_and(|exe| exe.trim().eq_ignore_ascii_case("explorer.exe"))
+}
+
+/// Returns `true` when the active foreground window belongs to a Shell surface whose
+/// activation explicitly summons and reveals the Windows taskbar (Start Menu, Search,
+/// Quick Settings / Control Center, System Tray Overflow, or the Taskbar itself).
+///
+/// Intentionally excludes IME / clipboard / emoji hosts (`TextInputHost.exe`) and
+/// `ShellExperienceHost.exe` overlays (such as the Snipping overlay) so typing or
+/// capturing inside a fullscreen game does not prematurely reveal widgets.
+pub(crate) fn is_taskbar_summoning_shell_window_identity(
+    class_name: &str,
+    exe_name: Option<&str>,
+) -> bool {
+    if matches!(
+        class_name,
+        "Shell_TrayWnd"
+            | "Shell_SecondaryTrayWnd"
+            | "ControlCenterWindow"
+            | "TopLevelWindowForOverflowXamlIsland"
+            | "NotifyIconOverflowWindow"
+    ) {
+        return true;
+    }
+    exe_name.is_some_and(|raw| {
+        let name = raw.trim();
+        name.eq_ignore_ascii_case("startmenuexperiencehost.exe")
+            || name.eq_ignore_ascii_case("searchhost.exe")
+            || name.eq_ignore_ascii_case("searchapp.exe")
+    })
 }
 
 /// Returns `true` if `class_name` represents a transient desktop shell flyout or tooltip window
@@ -105,6 +154,66 @@ pub(crate) fn pick_lowest_backdrop_anchor(
 #[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn rects_intersect(a: [i32; 4], b: [i32; 4]) -> bool {
     a[0].max(b[0]) < a[2].min(b[2]) && a[1].max(b[1]) < a[3].min(b[3])
+}
+
+/// Returns `true` when `rect` has positive area and covers all four edges of `mon` within `tol_px`.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn rect_covers_monitor(rect: [i32; 4], mon: [i32; 4], tol_px: i32) -> bool {
+    rect[2] > rect[0]
+        && rect[3] > rect[1]
+        && rect[0] <= mon[0].saturating_add(tol_px)
+        && rect[1] <= mon[1].saturating_add(tol_px)
+        && rect[2] >= mon[2].saturating_sub(tol_px)
+        && rect[3] >= mon[3].saturating_sub(tol_px)
+}
+
+/// Returns `true` when either the extended frame bounds or full window bounds cover the monitor
+/// as a borderless / windowed-fullscreen / F11 fullscreen window.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn window_bounds_cover_monitor(
+    win_rect: [i32; 4],
+    ext_rect: Option<[i32; 4]>,
+    mon_rect: [i32; 4],
+) -> bool {
+    const TOL_PX: i32 = 2;
+    const DWM_FRAME_TOL_PX: i32 = 12;
+
+    if let Some(ext) = ext_rect {
+        if rect_covers_monitor(ext, mon_rect, TOL_PX) {
+            return true;
+        }
+    }
+    rect_covers_monitor(win_rect, mon_rect, TOL_PX)
+        && ext_rect.map_or(true, |ext| rect_covers_monitor(ext, mon_rect, DWM_FRAME_TOL_PX))
+}
+
+/// Returns `true` when a window ordered strictly above `taskbar_hwnd` occludes the taskbar.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn window_bounds_occlude_taskbar(
+    win_rect: [i32; 4],
+    ext_rect: Option<[i32; 4]>,
+    mon_rect: [i32; 4],
+    tb_rect: [i32; 4],
+    tb_is_topmost: bool,
+    same_monitor: bool,
+) -> bool {
+    if window_bounds_cover_monitor(win_rect, ext_rect, mon_rect) {
+        return true;
+    }
+    if !tb_is_topmost && same_monitor {
+        let vis = ext_rect.unwrap_or(win_rect);
+        let mon_w = i64::from((mon_rect[2] - mon_rect[0]).max(1));
+        let mon_h = i64::from((mon_rect[3] - mon_rect[1]).max(1));
+        let vis_w = i64::from((vis[2] - vis[0]).max(0));
+        let vis_h = i64::from((vis[3] - vis[1]).max(0));
+        if (rects_intersect(vis, tb_rect) || rects_intersect(win_rect, tb_rect))
+            && vis_w * 10 >= mon_w * 7
+            && vis_h * 10 >= mon_h * 7
+        {
+            return true;
+        }
+    }
+    false
 }
 
 /// Horizontal gap (in DIPs) enforced between MediaBar and MonitorBar when adjacent on the taskbar.
@@ -347,11 +456,33 @@ mod tests {
             "TopLevelWindowForOverflowXamlIsland"
         ));
         assert!(is_shell_or_flyout_class_name("XamlExplorerHostIslandWindow"));
-        assert!(is_shell_or_flyout_class_name("Windows.UI.Core.CoreWindow"));
+        assert!(is_shell_or_flyout_class_name(
+            "XamlExplorerHostIslandWindow_WASDK"
+        ));
+        assert!(is_shell_or_flyout_class_name("MultitaskingViewFrame"));
 
+        assert!(!is_shell_or_flyout_class_name("Windows.UI.Core.CoreWindow"));
         assert!(!is_shell_or_flyout_class_name("Chrome_WidgetWin_1"));
         assert!(!is_shell_or_flyout_class_name("ApplicationFrameWindow"));
         assert!(!is_shell_or_flyout_class_name("CabinetWClass"));
+
+        // CoreWindow is shell/flyout only when hosted by Explorer or a known shell flyout host.
+        assert!(is_shell_or_flyout_window_identity(
+            "Windows.UI.Core.CoreWindow",
+            Some("explorer.exe")
+        ));
+        assert!(is_shell_or_flyout_window_identity(
+            "Windows.UI.Core.CoreWindow",
+            Some("ShellExperienceHost.exe")
+        ));
+        assert!(!is_shell_or_flyout_window_identity(
+            "Windows.UI.Core.CoreWindow",
+            Some("Minecraft.Windows.exe")
+        ));
+        assert!(!is_shell_or_flyout_window_identity(
+            "Windows.UI.Core.CoreWindow",
+            None
+        ));
     }
 
     #[test]
@@ -362,9 +493,115 @@ mod tests {
         assert!(is_shell_flyout_process_name("SearchHost.exe"));
         assert!(is_shell_flyout_process_name("TextInputHost.exe"));
         assert!(is_shell_flyout_process_name("Widgets.exe"));
+        assert!(is_shell_flyout_process_name("LockApp.exe"));
 
         assert!(!is_shell_flyout_process_name("explorer.exe"));
         assert!(!is_shell_flyout_process_name("chrome.exe"));
+    }
+
+    #[test]
+    fn fullscreen_geometry_helpers_detect_all_fullscreen_variants_without_false_positives() {
+        let mon = [0, 0, 1920, 1080];
+        let tb = [0, 1032, 1920, 1080];
+
+        // 1. Standard borderless fullscreen
+        assert!(window_bounds_cover_monitor(mon, Some(mon), mon));
+        assert!(window_bounds_occlude_taskbar(
+            mon,
+            Some(mon),
+            mon,
+            tb,
+            true,
+            true
+        ));
+
+        // 2. Windowed-fullscreen keeping WS_THICKFRAME: GetWindowRect covers mon while DWM frame insets 8px
+        let ext_thick = [8, 0, 1912, 1072];
+        assert!(window_bounds_cover_monitor(mon, Some(ext_thick), mon));
+        assert!(window_bounds_occlude_taskbar(
+            mon,
+            Some(ext_thick),
+            mon,
+            tb,
+            true,
+            true
+        ));
+
+        // 3. 1px flip-prevention / fractional-DPI rounding tolerance
+        let flipped = [0, 0, 1920, 1079];
+        assert!(window_bounds_cover_monitor(flipped, Some(flipped), mon));
+
+        // 4. Ordinary maximized window above visible taskbar (bottom reaches ~1032/1040, never covers monitor)
+        let normal_max_win = [-8, -8, 1928, 1040];
+        let normal_max_ext = [0, 0, 1920, 1032];
+        assert!(!window_bounds_cover_monitor(
+            normal_max_win,
+            Some(normal_max_ext),
+            mon
+        ));
+        assert!(!window_bounds_occlude_taskbar(
+            normal_max_win,
+            Some(normal_max_ext),
+            mon,
+            tb,
+            true,
+            true
+        ));
+
+        // 5. Small topmost floating utility window overlapping taskbar must NOT trigger fullscreen
+        let small_popup = [1400, 700, 1900, 1060];
+        assert!(!window_bounds_occlude_taskbar(
+            small_popup,
+            Some(small_popup),
+            mon,
+            tb,
+            false,
+            true
+        ));
+
+        // 6. Explorer stripped taskbar topmost due to RudeApp / 4:3 letterboxed fullscreen
+        let pillarboxed = [240, 0, 1680, 1080];
+        assert!(window_bounds_occlude_taskbar(
+            pillarboxed,
+            Some(pillarboxed),
+            mon,
+            tb,
+            false,
+            true
+        ));
+    }
+
+    #[test]
+    fn taskbar_summoning_shell_window_identity_matches_start_search_and_tray_only() {
+        assert!(is_taskbar_summoning_shell_window_identity(
+            "Windows.UI.Core.CoreWindow",
+            Some("StartMenuExperienceHost.exe")
+        ));
+        assert!(is_taskbar_summoning_shell_window_identity(
+            "Windows.UI.Core.CoreWindow",
+            Some("SearchHost.exe")
+        ));
+        assert!(is_taskbar_summoning_shell_window_identity(
+            "ControlCenterWindow",
+            Some("ShellHost.exe")
+        ));
+        assert!(is_taskbar_summoning_shell_window_identity(
+            "Shell_TrayWnd",
+            Some("explorer.exe")
+        ));
+
+        assert!(!is_taskbar_summoning_shell_window_identity(
+            "Windows.UI.Core.CoreWindow",
+            Some("TextInputHost.exe")
+        ));
+        assert!(!is_taskbar_summoning_shell_window_identity(
+            "Windows.UI.Core.CoreWindow",
+            Some("ShellExperienceHost.exe")
+        ));
+        assert!(!is_taskbar_summoning_shell_window_identity(
+            "Chrome_WidgetWin_1",
+            Some("chrome.exe")
+        ));
     }
 
     #[test]

@@ -4,15 +4,13 @@
 //! aligned with the Windows 11 Liquid Glass design system.
 
 use super::super::devices::DeviceKind;
-use windows::Foundation::Numerics::Matrix3x2;
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_BEZIER_SEGMENT, D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_BEGIN_HOLLOW,
     D2D1_FIGURE_END_CLOSED, D2D1_FIGURE_END_OPEN, D2D_POINT_2F, D2D_RECT_F, D2D_SIZE_F,
 };
 use windows::Win32::Graphics::Direct2D::{
     ID2D1DCRenderTarget, ID2D1Factory1, ID2D1SolidColorBrush, ID2D1StrokeStyle, D2D1_ARC_SEGMENT,
-    D2D1_ARC_SIZE_LARGE, D2D1_ARC_SIZE_SMALL, D2D1_ELLIPSE, D2D1_ROUNDED_RECT,
-    D2D1_SWEEP_DIRECTION_CLOCKWISE,
+    D2D1_ARC_SIZE_SMALL, D2D1_ELLIPSE, D2D1_ROUNDED_RECT, D2D1_SWEEP_DIRECTION_CLOCKWISE,
 };
 
 /// Draws a crisp 16-DIP-equivalent pure vector glyph for the given `DeviceKind`.
@@ -881,87 +879,6 @@ pub(super) unsafe fn draw_device_kind_icon(
                 rt.DrawLine(seg[0], seg[1], brush, 1.25 * s, stroke);
             }
         }
-    }
-}
-
-/// Draws a smooth circular refresh glyph rotated by `angle_rad` around `(cx, cy)`.
-pub(super) unsafe fn draw_refresh_icon(
-    d2d_factory: &ID2D1Factory1,
-    rt: &ID2D1DCRenderTarget,
-    cx: f32,
-    cy: f32,
-    s: f32,
-    angle_rad: f32,
-    brush: &ID2D1SolidColorBrush,
-    stroke: Option<&ID2D1StrokeStyle>,
-) {
-    let mut prev = Matrix3x2::default();
-    rt.GetTransform(&mut prev);
-
-    if angle_rad.abs() > 0.001 {
-        let (sin_a, cos_a) = angle_rad.sin_cos();
-        let rot = Matrix3x2 {
-            M11: cos_a,
-            M12: sin_a,
-            M21: -sin_a,
-            M22: cos_a,
-            M31: cx - cx * cos_a + cy * sin_a,
-            M32: cy - cx * sin_a - cy * cos_a,
-        };
-        rt.SetTransform(&rot);
-    }
-
-    let r = 4.6 * s;
-    if let Ok(geo) = d2d_factory.CreatePathGeometry() {
-        if let Ok(sink) = geo.Open() {
-            let start = D2D_POINT_2F {
-                x: cx + r * 0.72,
-                y: cy + r * 0.68,
-            };
-            let end = D2D_POINT_2F {
-                x: cx + r * 0.76,
-                y: cy - r * 0.65,
-            };
-            sink.BeginFigure(start, D2D1_FIGURE_BEGIN_HOLLOW);
-            sink.AddArc(&D2D1_ARC_SEGMENT {
-                point: end,
-                size: D2D_SIZE_F {
-                    width: r,
-                    height: r,
-                },
-                rotationAngle: 0.0,
-                sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE,
-                arcSize: D2D1_ARC_SIZE_LARGE,
-            });
-            sink.EndFigure(D2D1_FIGURE_END_OPEN);
-            let _ = sink.Close();
-            rt.DrawGeometry(&geo, brush, 1.3 * s, stroke);
-
-            rt.DrawLine(
-                end,
-                D2D_POINT_2F {
-                    x: end.x - 2.6 * s,
-                    y: end.y - 0.1 * s,
-                },
-                brush,
-                1.3 * s,
-                stroke,
-            );
-            rt.DrawLine(
-                end,
-                D2D_POINT_2F {
-                    x: end.x + 0.1 * s,
-                    y: end.y - 2.6 * s,
-                },
-                brush,
-                1.3 * s,
-                stroke,
-            );
-        }
-    }
-
-    if angle_rad.abs() > 0.001 {
-        rt.SetTransform(&prev);
     }
 }
 

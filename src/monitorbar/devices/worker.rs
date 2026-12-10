@@ -1,15 +1,16 @@
 //! Background MTA worker managing on-demand & event-driven device battery polling.
 //!
 //! Zero steady-state CPU when the device panel is closed:
-//! - Performs one lightweight startup warmup so first click is instant.
-//! - Runs a 15-second periodic refresh ONLY while the panel is open.
+//! - Performs one lightweight startup warmup so first click displays cached devices immediately.
+//! - Refreshes immediately when the panel opens, then repeats 1 second after each refresh completes.
+//! - Stores the latest device snapshot in memory across panel open/close cycles.
 //! - Debounces `WM_DEVICECHANGE` / `WM_POWERBROADCAST` hotplug notifications.
 
 use super::bluetooth::query_bluetooth_devices;
 use super::hid::query_hid_devices;
 use super::system_battery::query_system_battery;
 use super::xinput::query_xinput_devices;
-use super::{DeviceAggregator, DeviceSnapshot};
+use super::{devices_display_equal, DeviceAggregator, DeviceSnapshot};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -18,7 +19,7 @@ use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
-const OPEN_POLL_INTERVAL: Duration = Duration::from_secs(15);
+const OPEN_POLL_INTERVAL: Duration = Duration::from_secs(1);
 const HOTPLUG_DEBOUNCE: Duration = Duration::from_millis(650);
 
 enum DeviceCmd {
@@ -62,10 +63,6 @@ impl DeviceMonitorHandle {
             .lock()
             .map(|g| g.clone())
             .unwrap_or_default()
-    }
-
-    pub fn request_refresh(&self) {
-        let _ = self.tx.send(DeviceCmd::RefreshNow);
     }
 
     pub fn set_panel_open(&self, open: bool) {
@@ -171,12 +168,18 @@ fn device_worker_loop(
 
             let merged = aggregator.merge(fresh, now_ms);
 
-            if let Ok(mut guard) = snapshot.lock() {
+            let should_notify = if let Ok(mut guard) = snapshot.lock() {
+                let changed = !guard.initialized || !devices_display_equal(&guard.devices, &merged);
                 guard.devices = merged;
                 guard.scanning = false;
                 guard.initialized = true;
+                changed
+            } else {
+                false
+            };
+            if should_notify {
+                post_notify(hwnd_raw, notify_msg);
             }
-            post_notify(hwnd_raw, notify_msg);
 
             next_poll_at = if panel_open {
                 Some(Instant::now() + OPEN_POLL_INTERVAL)
@@ -248,17 +251,14 @@ fn set_scanning(
     hwnd_raw: usize,
     notify_msg: u32,
 ) {
-    let changed = if let Ok(mut guard) = snapshot.lock() {
-        if guard.scanning != scanning {
-            guard.scanning = scanning;
-            true
-        } else {
-            false
-        }
+    let should_notify = if let Ok(mut guard) = snapshot.lock() {
+        let changed = guard.scanning != scanning;
+        guard.scanning = scanning;
+        changed && !guard.initialized
     } else {
         false
     };
-    if changed {
+    if should_notify {
         post_notify(hwnd_raw, notify_msg);
     }
 }

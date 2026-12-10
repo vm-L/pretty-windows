@@ -144,7 +144,6 @@ struct DevicePanelInner {
     last_color_tick: Instant,
     last_flow_tick: Instant,
     flow_phase: f64,
-    refresh_spin_rad: f32,
 
     anim_phase: PopupAnimPhase,
     open_spring: Spring1D,
@@ -259,7 +258,6 @@ impl DevicePanelPopup {
                 last_color_tick: Instant::now(),
                 last_flow_tick: Instant::now(),
                 flow_phase: 0.0,
-                refresh_spin_rad: 0.0,
                 anim_phase: PopupAnimPhase::Open,
                 open_spring: Spring1D::still(1.0),
                 open_elapsed: 1.0,
@@ -405,7 +403,6 @@ impl DevicePanelPopup {
         state.last_color_tick = Instant::now();
         state.last_flow_tick = Instant::now();
         state.flow_phase = shared_liquid_flow_phase();
-        state.refresh_spin_rad = 0.0;
 
         let layout = state.current_layout();
         state.recompute_window_rect(layout.win_w, layout.win_h);
@@ -417,9 +414,11 @@ impl DevicePanelPopup {
         state.close_progress = 0.0;
         state.close_started_at = None;
 
-        // Notify background worker that panel is open (triggers immediate async refresh + 15s poll).
+        // Notify background worker that panel is open (triggers immediate async refresh + 1s post-refresh poll).
         state.devices.set_panel_open(true);
-        state.devices_snap.scanning = true;
+        if !state.devices_snap.initialized {
+            state.devices_snap.scanning = true;
+        }
 
         let _ = state.render();
         state.sync_timer_rate();
@@ -579,7 +578,7 @@ impl DevicePanelInner {
     }
 
     pub(super) fn sync_timer_rate(&mut self) {
-        let need_fast = self.anim_phase != PopupAnimPhase::Open || self.devices_snap.scanning;
+        let need_fast = self.anim_phase != PopupAnimPhase::Open;
         let desired = if need_fast {
             POPUP_ANIM_INTERVAL_MS
         } else {
@@ -648,6 +647,5 @@ impl DevicePanelInner {
         self.close_started_at = None;
         self.hover = DevicePanelHitZone::None;
         self.tracking_leave = false;
-        self.refresh_spin_rad = 0.0;
     }
 }

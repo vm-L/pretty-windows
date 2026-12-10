@@ -1,6 +1,6 @@
 //! Direct2D 5-layer Liquid Glass renderer for the MonitorBar connected-device battery panel.
 
-use super::icons::{draw_charging_bolt, draw_device_kind_icon, draw_refresh_icon};
+use super::icons::{draw_charging_bolt, draw_device_kind_icon};
 use super::layout::DevicePanelHitZone;
 use super::DevicePanelInner;
 use super::super::devices::{infer_device_kind_from_name, DeviceInfo, DeviceKind, PowerState};
@@ -217,7 +217,7 @@ impl DevicePanelInner {
                         let _ = ManuallyDrop::into_inner(cp.opacityBrush);
                     }
 
-                    self.draw_header(&layout, accent, close_dy, s);
+                    self.draw_header(&layout, close_dy);
                     self.draw_device_cards(&layout, accent, close_dy, s);
 
                     if use_layer {
@@ -252,16 +252,10 @@ impl DevicePanelInner {
     unsafe fn draw_header(
         &self,
         layout: &super::layout::DevicePanelLayout,
-        accent: Rgb,
         close_dy: f32,
-        s: f32,
     ) {
         let primary_fg = primary_text_color(self.light_glass);
-        let muted_fg = muted_text_color(self.light_glass);
         let Some(ref header_fmt) = self.header_fmt else {
-            return;
-        };
-        let Some(ref sub_fmt) = self.sub_fmt else {
             return;
         };
 
@@ -283,67 +277,6 @@ impl DevicePanelInner {
             header_fmt,
             primary_fg,
         );
-
-        let mut btn_r = layout.refresh_btn_rect;
-        btn_r.top += close_dy;
-        btn_r.bottom += close_dy;
-        let btn_hovered = self.hover == DevicePanelHitZone::RefreshBtn;
-        if btn_hovered || self.devices_snap.scanning {
-            let bg = if btn_hovered {
-                if self.light_glass {
-                    D2D1_COLOR_F {
-                        r: 0.0,
-                        g: 0.0,
-                        b: 0.0,
-                        a: 0.075,
-                    }
-                } else {
-                    D2D1_COLOR_F {
-                        r: 1.0,
-                        g: 1.0,
-                        b: 1.0,
-                        a: 0.13,
-                    }
-                }
-            } else {
-                d2d_color_rgb(accent, if self.light_glass { 0.14 } else { 0.18 })
-            };
-            if let Ok(b) = self.rt.CreateSolidColorBrush(&bg, None) {
-                let rr = D2D1_ROUNDED_RECT {
-                    rect: d2d_rect(btn_r),
-                    radiusX: 7.0 * s,
-                    radiusY: 7.0 * s,
-                };
-                self.rt.FillRoundedRectangle(&rr, &b);
-            }
-        }
-
-        let icon_col = if self.devices_snap.scanning {
-            d2d_color_rgb(accent, 0.96)
-        } else if btn_hovered {
-            primary_fg
-        } else {
-            muted_fg
-        };
-        if let Ok(ib) = self.rt.CreateSolidColorBrush(&icon_col, None) {
-            let angle = if self.devices_snap.scanning {
-                self.refresh_spin_rad
-            } else {
-                0.0
-            };
-            draw_refresh_icon(
-                &self.d2d_factory,
-                &self.rt,
-                (btn_r.left + btn_r.right) * 0.5,
-                (btn_r.top + btn_r.bottom) * 0.5,
-                s,
-                angle,
-                &ib,
-                self.round_stroke.as_ref(),
-            );
-        }
-
-        let _ = sub_fmt;
     }
 
     unsafe fn draw_device_cards(

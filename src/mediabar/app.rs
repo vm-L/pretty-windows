@@ -59,8 +59,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetWindowLongPtrW, IsIconic, IsWindow, IsWindowVisible, KillTimer, LoadCursorW, PostMessageW,
     RegisterClassExW, RegisterWindowMessageW, SetCursor, SetTimer, SetWindowLongPtrW,
     SetWindowPos, ShowWindow, GWLP_USERDATA, HCURSOR, HICON, HTCLIENT, HWND_TOPMOST, IDC_ARROW,
-    MA_NOACTIVATE, SC_MINIMIZE, SWP_NOACTIVATE, SW_HIDE, SW_SHOWNOACTIVATE, WM_APP,
-    WM_CAPTURECHANGED, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    MA_NOACTIVATE, SC_MINIMIZE, SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_NOSENDCHANGING,
+    SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE, WM_APP, WM_CAPTURECHANGED, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_LBUTTONDOWN, WM_LBUTTONUP,
     WM_MBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONUP, WM_SETCURSOR,
     WM_SETTINGCHANGE, WM_SYSCOMMAND, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
     WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
@@ -346,6 +346,9 @@ impl AppState {
             self.set_bar_visible(false);
             return;
         }
+        let was_hidden = self.hidden_by_guard
+            || !self.visible
+            || unsafe { !IsWindowVisible(self.hwnd).as_bool() || IsIconic(self.hwnd).as_bool() };
         self.hidden_by_guard = false;
 
         let scale = (tb.dpi as f32) / 96.0;
@@ -372,25 +375,25 @@ impl AppState {
         self.win_h = h;
         self.dpi = tb.dpi;
 
-        if geom_changed {
+        if geom_changed || was_hidden {
+            let mut swp_flags = SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOSENDCHANGING;
+            if was_hidden {
+                swp_flags |= SWP_SHOWWINDOW;
+            }
             unsafe {
-                let _ = SetWindowPos(
-                    self.hwnd,
-                    HWND_TOPMOST,
-                    x,
-                    y,
-                    w,
-                    h,
-                    SWP_NOACTIVATE,
-                );
+                let _ = SetWindowPos(self.hwnd, HWND_TOPMOST, x, y, w, h, swp_flags);
+            }
+            if was_hidden {
+                self.visible = true;
             }
             self.refresh_backdrop_sample();
             self.dirty = true;
-        } else {
-            ensure_above_taskbar(self.hwnd, tb.taskbar_hwnd);
         }
 
         self.set_bar_visible(true);
+        if !geom_changed && !was_hidden {
+            ensure_above_taskbar(self.hwnd, tb.taskbar_hwnd);
+        }
         if force_render || self.dirty {
             self.render_now();
         }
@@ -413,7 +416,7 @@ impl AppState {
             self.dirty = true;
             self.render_now();
         } else {
-            if !self.visible {
+            if !self.visible && unsafe { !IsWindowVisible(self.hwnd).as_bool() } {
                 return;
             }
             self.visible = false;

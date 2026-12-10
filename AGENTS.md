@@ -136,14 +136,14 @@ src/
 │   │   ├── hid/       # [Windows] 非阻塞 Overlapped HID 采集引擎与分品牌协议探针（mod.rs / brands.rs）
 │   │   ├── xinput.rs  # [Windows] 动态加载 XInput 手柄电量查询
 │   │   ├── system_battery.rs# [Windows] 本机笔记本/UPS 电池采集（台式机自动隐藏）
-│   │   └── worker.rs  # [Windows] 面板开关按需轮询与热插拔防抖后台工作线程
+│   │   └── worker.rs  # [Windows] 启动预热、内存缓存保活与面板打开 1 秒间隔自动刷新工作线程
 │   ├── device_panel/  # 左键 Liquid Glass 已连接设备电量浮窗面板
 │   │   ├── mod.rs     # DevicePanelPopup 公开控制器、动画推进与窗口生命周期
 │   │   ├── layout.rs  # 跨平台面板几何、滚动裁剪、锚点定位、命中测试与单元测试
 │   │   ├── render.rs  # 5 层 Liquid Glass 面板、设备卡片、电量胶囊条与空态 D2D 渲染
-│   │   ├── icons.rs   # 15 类纯 Direct2D 矢量设备图标、充电闪电与刷新旋转图标绘制
+│   │   ├── icons.rs   # 15 类纯 Direct2D 矢量设备图标与充电闪电图标绘制
 │   │   ├── inline_edit.rs# [Windows] 隐藏 EDIT 代理与 Liquid Glass 内联设备重命名输入框
-│   │   └── wndproc.rs # Win32 消息分发、滚轮滚动、手动刷新与左键卡片内联重命名触发
+│   │   └── wndproc.rs # Win32 消息分发、滚轮滚动与左键卡片内联重命名触发
 │   ├── layout.rs      # 3 列紧凑几何布局、隐藏列收缩与垂直居中单元测试
 │   ├── metrics.rs     # 1 秒后台性能采样（网速/CPU/内存/显卡/硬盘）与格式化/聚合单元测试
 │   ├── wireless.rs    # WinRT/Win32 WiFi 与蓝牙状态开关、枚举与配对/配置文件控制
