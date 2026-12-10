@@ -91,15 +91,10 @@ impl Config {
     }
 }
 
-/// Resolves the portable configuration file path next to the current executable.
+/// Resolves the portable configuration file path (`<exe_dir>/data/MediaBar.toml`).
 #[allow(dead_code)]
 pub fn portable_config_path() -> PathBuf {
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            return dir.join("MediaBar.toml");
-        }
-    }
-    PathBuf::from("MediaBar.toml")
+    crate::system::portable_data_file_path("MediaBar.toml")
 }
 
 #[cfg(test)]

@@ -177,14 +177,10 @@ fn sanitize_device_alias(raw: &str) -> String {
     out.trim().to_string()
 }
 
-/// Returns the portable configuration path (`<exe_dir>/MonitorBar.toml`).
+/// Returns the portable configuration path (`<exe_dir>/data/MonitorBar.toml`).
 #[cfg_attr(not(windows), allow(dead_code))]
 pub fn portable_config_path() -> PathBuf {
-    let exe_dir = std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(|d| d.to_path_buf()))
-        .unwrap_or_else(|| PathBuf::from("."));
-    exe_dir.join("MonitorBar.toml")
+    crate::system::portable_data_file_path("MonitorBar.toml")
 }
 
 /// Loads `MonitorBar.toml`, creating defaults only when the file does not exist.

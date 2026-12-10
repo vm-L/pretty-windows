@@ -3,7 +3,7 @@ use super::super::layout::{animated_tray_card_rect, TrayMenuHover, TrayMenuItem,
 use crate::color::Rgb;
 use crate::deskbox::DeskBoxTrayAction;
 use crate::file_searcher::FileSearcherTrayAction;
-use crate::ui::glass::{create_dc_render_target, create_text_format, d2d_rect, danger_text_color, draw_divider, draw_geometry_rim, draw_glass_interior, draw_row_highlight, draw_text_in_rect, identity_matrix, muted_text_color, primary_text_color};
+use crate::ui::glass::{create_dc_render_target, create_text_format, d2d_rect, danger_text_color, draw_divider, draw_geometry_rim, draw_glass_interior, draw_row_highlight, draw_text_in_rect, identity_matrix, measure_text_width, muted_text_color, primary_text_color};
 use crate::ui::{ease_out_cubic, ease_retract, popup_glass_recipe, rgb_luma, row_stagger_dy, window_master_alpha, GlassSurfaceStyle, PopupAnimPhase, RectF, PANEL_RADIUS_DIP};
 use std::mem::ManuallyDrop;
 use windows::core::Interface;
@@ -743,19 +743,30 @@ impl TrayMenuInner {
                                         );
                                     }
 
-                                    let right_reserve = if action == FileSearcherTrayAction::Hotkey
-                                        && !self.filesearcher_state.hotkey_label.is_empty()
-                                    {
-                                        96.0 * s
+                                    let label_left = rect.left + 34.0 * s;
+                                    let row_right = rect.right - 10.0 * s;
+                                    let has_hotkey_hint = action == FileSearcherTrayAction::Hotkey
+                                        && !self.filesearcher_state.hotkey_label.is_empty();
+                                    let (label_right, hint_left) = if has_hotkey_hint {
+                                        // Measure the actual label width so `"热键"` never truncates
+                                        // to `"热..."`, while giving all remaining space to the shortcut badge.
+                                        let measured_label = measure_text_width(
+                                            &self.dwrite_factory,
+                                            action.label(),
+                                            &title_fmt,
+                                            rect.height(),
+                                        )
+                                        .unwrap_or(32.0 * s)
+                                        .ceil();
+                                        let l_right =
+                                            (label_left + measured_label + 6.0 * s).min(row_right);
+                                        let h_left = (l_right + 6.0 * s).min(row_right);
+                                        (l_right, h_left)
                                     } else {
-                                        10.0 * s
+                                        (row_right, row_right)
                                     };
-                                    let label_rect = RectF::new(
-                                        rect.left + 34.0 * s,
-                                        rect.top,
-                                        rect.right - right_reserve,
-                                        rect.bottom,
-                                    );
+                                    let label_rect =
+                                        RectF::new(label_left, rect.top, label_right, rect.bottom);
                                     draw_text_in_rect(
                                         &self.dwrite_factory,
                                         &self.rt,
@@ -764,24 +775,24 @@ impl TrayMenuInner {
                                         &title_fmt,
                                         fg,
                                     );
-                                    if action == FileSearcherTrayAction::Hotkey
-                                        && !self.filesearcher_state.hotkey_label.is_empty()
-                                    {
+                                    if has_hotkey_hint {
                                         if let Some(ref hf) = hint_fmt {
                                             let hint_rect = RectF::new(
-                                                rect.right - 92.0 * s,
+                                                hint_left,
                                                 rect.top,
-                                                rect.right - 10.0 * s,
+                                                row_right,
                                                 rect.bottom,
                                             );
-                                            draw_text_in_rect(
-                                                &self.dwrite_factory,
-                                                &self.rt,
-                                                &self.filesearcher_state.hotkey_label,
-                                                hint_rect,
-                                                hf,
-                                                muted_text_color(self.light_glass),
-                                            );
+                                            if hint_rect.width() > 4.0 * s {
+                                                draw_text_in_rect(
+                                                    &self.dwrite_factory,
+                                                    &self.rt,
+                                                    &self.filesearcher_state.hotkey_label,
+                                                    hint_rect,
+                                                    hf,
+                                                    muted_text_color(self.light_glass),
+                                                );
+                                            }
                                         }
                                     }
                                     if idx == 0 {

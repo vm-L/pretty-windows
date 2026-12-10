@@ -538,14 +538,10 @@ fn compare_natural_ci(a: &str, b: &str) -> std::cmp::Ordering {
     }
 }
 
-/// Returns the portable configuration path (`<exe_dir>/DeskBox.toml`).
+/// Returns the portable configuration path (`<exe_dir>/data/DeskBox.toml`).
 #[cfg_attr(not(windows), allow(dead_code))]
 pub fn portable_config_path() -> PathBuf {
-    let exe_dir = std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(|d| d.to_path_buf()))
-        .unwrap_or_else(|| PathBuf::from("."));
-    exe_dir.join("DeskBox.toml")
+    crate::system::portable_data_file_path("DeskBox.toml")
 }
 
 /// Loads `DeskBox.toml`, creating defaults only when missing.

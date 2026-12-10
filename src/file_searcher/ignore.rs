@@ -3,14 +3,17 @@
 
 /// Default `FileSearcher.ignore` content created on first use.
 pub const DEFAULT_IGNORE_CONTENT: &str = "\
-# FileSearcher 排除规则（语法参考 .gitignore，保存后自动生效）
+# FileSearcher 排除规则（支持 .gitignore 语法与 Windows 路径，保存后自动生效）
 # 格式不合法的单条规则会被自动跳过，不影响其他有效规则。
 #
 # 常用写法：
-#   *.tmp              排除所有 .tmp 文件
-#   node_modules/      排除名为 node_modules 的目录及其下所有内容
-#   /Windows/WinSxS/   排除任意盘符根目录下的 Windows/WinSxS 目录
-#   !important.tmp     反选（即使前面匹配排除，也保留该文件）
+#   D:\\Games\\Cache          直接粘贴 Windows 目录或文件路径（仅匹配对应盘符）
+#   \"C:\\Program Files\\App\"  支持资源管理器“复制文件地址”自带的双引号
+#   E:\\                     排除整个盘符
+#   *.tmp                    排除所有 .tmp 文件
+#   node_modules/            排除名为 node_modules 的目录及其下所有内容
+#   /Windows/WinSxS/         排除任意盘符根目录下的 Windows/WinSxS 目录
+#   !important.tmp           反选（即使前面匹配排除，也保留该文件）
 
 # 系统高频噪音目录与临时文件
 $RECYCLE.BIN/
@@ -31,11 +34,13 @@ AppData/Local/Temp/
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum RuleFastKind {
+    /// Matches an entire volume (e.g. `E:\`).
+    DriveRoot,
     /// Simple literal directory/file segment with no wildcards (e.g. `node_modules/`, `$recycle.bin/`).
     LiteralSegment,
     /// Simple extension wildcard `*.ext` with no other glob chars.
     ExtensionSuffix(String),
-    /// Literal relative path with `/` and no wildcards (e.g. `windows/winsxs/`, `appdata/local/temp/`).
+    /// Literal relative or drive-anchored path with no wildcards (e.g. `windows/winsxs/`, `D:\Games\Cache`).
     LiteralPath,
     /// Full glob matcher fallback (`*`, `?`, `[...]`, `**`).
     Glob,
@@ -46,6 +51,9 @@ struct CompiledRule {
     negated: bool,
     dir_only: bool,
     anchored: bool,
+    /// Optional lowercase ASCII drive letter (e.g. `Some(b'd')` for `D:\...`).
+    /// `None` matches across all volumes (standard `.gitignore` rules).
+    drive: Option<u8>,
     /// Normalized lowercase slash-separated pattern segments or glob pattern.
     pattern: String,
     /// True if pattern contains `/` (matches against relative path from volume root).
@@ -101,13 +109,13 @@ impl IgnoreMatcher {
         if self.rules.is_empty() {
             return false;
         }
-        let rel = normalize_windows_rel_path(full_path);
-        if rel.is_empty() {
+        let (path_drive, rel) = normalize_windows_path(full_path);
+        if rel.is_empty() && path_drive.is_none() {
             return false;
         }
         let mut excluded = false;
         for rule in &self.rules {
-            if rule_matches(rule, &rel, is_dir) {
+            if rule_matches(rule, path_drive, &rel, is_dir) {
                 excluded = !rule.negated;
             }
         }
@@ -121,7 +129,7 @@ enum RuleParseOutcome {
     Invalid,
 }
 
-/// Validates and compiles a single `.gitignore` rule line.
+/// Validates and compiles a single `.gitignore` or Windows path rule line.
 fn parse_single_rule(raw_line: &str) -> RuleParseOutcome {
     // Strip trailing unescaped spaces/CR.
     let line = strip_unescaped_trailing_spaces(raw_line.trim_end_matches('\r'));
@@ -134,11 +142,20 @@ fn parse_single_rule(raw_line: &str) -> RuleParseOutcome {
         return RuleParseOutcome::Invalid;
     }
 
-    let mut chars_str = line.as_str();
+    // Allow harmless leading spaces before rules (unless escaped with `\ `).
+    let mut chars_str = if line.starts_with("\\ ") {
+        line.as_str()
+    } else {
+        line.trim_start()
+    };
+    if chars_str.is_empty() {
+        return RuleParseOutcome::SkipEmpty;
+    }
+
     let mut negated = false;
     if let Some(rest) = chars_str.strip_prefix('!') {
         negated = true;
-        chars_str = rest;
+        chars_str = rest.trim_start();
     }
 
     // Bare `!` or whitespace-only after `!` is malformed.
@@ -146,20 +163,69 @@ fn parse_single_rule(raw_line: &str) -> RuleParseOutcome {
         return RuleParseOutcome::Invalid;
     }
 
-    // Reject unescaped Windows drive prefixes like `C:` or `\\?\` or malformed `::` / `///`
-    // while allowing standard `/` and relative Windows `\` converted to `/`.
-    // First validate escapes and `[...]` brackets before normalizing.
-    if !validate_glob_syntax(chars_str) {
+    // Support Windows Explorer "Copy as path" double quotes, e.g. `"C:\Program Files\App"`.
+    if chars_str.starts_with('"') || chars_str.ends_with('"') {
+        if chars_str.len() >= 2 && chars_str.starts_with('"') && chars_str.ends_with('"') {
+            chars_str = &chars_str[1..chars_str.len() - 1];
+            if chars_str.trim().is_empty() || chars_str.contains('"') {
+                return RuleParseOutcome::Invalid;
+            }
+        } else {
+            return RuleParseOutcome::Invalid;
+        }
+    } else if chars_str.contains('"') {
+        return RuleParseOutcome::Invalid;
+    }
+
+    // Reject Windows-forbidden redirection/pipe chars in any rule.
+    if chars_str.contains(['<', '>', '|']) {
+        return RuleParseOutcome::Invalid;
+    }
+
+    // Check for Windows extended-length (`\\?\`) or drive-letter absolute path (`C:\...`, `D:/...`).
+    let win_candidate = chars_str.strip_prefix(r"\\?\").unwrap_or(chars_str);
+    let wb = win_candidate.as_bytes();
+    if wb.len() >= 3
+        && wb[0].is_ascii_alphabetic()
+        && wb[1] == b':'
+        && (wb[2] == b'\\' || wb[2] == b'/')
+    {
+        return parse_windows_drive_rule(wb[0].to_ascii_lowercase(), &win_candidate[2..], negated);
+    }
+    // Extended prefix without a valid drive root (e.g. `\\?\invalid`) is malformed.
+    if chars_str.starts_with(r"\\?\") {
+        return RuleParseOutcome::Invalid;
+    }
+
+    // For relative Windows directory paths like `node_modules\` or `Windows\WinSxS\`,
+    // normalize a trailing backslash (when preceded by a non-backslash char) into `/`
+    // while keeping bare `\` or `\\` rejected as malformed.
+    let mut owned_rel;
+    let rel_input = if chars_str.ends_with('\\') {
+        let trimmed_back = &chars_str[..chars_str.len() - 1];
+        if trimmed_back.is_empty() || trimmed_back.ends_with('\\') {
+            return RuleParseOutcome::Invalid;
+        }
+        owned_rel = String::with_capacity(chars_str.len());
+        owned_rel.push_str(trimmed_back);
+        owned_rel.push('/');
+        owned_rel.as_str()
+    } else {
+        chars_str
+    };
+
+    // Validate escapes and `[...]` brackets before normalizing.
+    if !validate_glob_syntax(rel_input) {
         return RuleParseOutcome::Invalid;
     }
 
     // Unescape `\#` / `\!` at start and normalize `\` separators (non-escape) into `/`.
-    let normalized = normalize_rule_pattern(chars_str);
+    let normalized = normalize_rule_pattern(rel_input);
     if normalized.is_empty() || normalized == "/" || normalized.contains("//") {
         return RuleParseOutcome::Invalid;
     }
 
-    // Reject illegal `***` triple-star wildcards or Windows reserved colon syntax in patterns.
+    // Reject illegal `***` triple-star wildcards or stray colons outside a Windows drive prefix.
     if normalized.contains("***") || normalized.contains(':') {
         return RuleParseOutcome::Invalid;
     }
@@ -187,7 +253,7 @@ fn parse_single_rule(raw_line: &str) -> RuleParseOutcome {
     let lower_pat = pat.to_lowercase();
     let has_glob_meta = lower_pat.contains(['*', '?', '[', '\\']);
     let fast = if !has_glob_meta {
-        if has_slash {
+        if has_slash || anchored {
             RuleFastKind::LiteralPath
         } else {
             RuleFastKind::LiteralSegment
@@ -207,6 +273,70 @@ fn parse_single_rule(raw_line: &str) -> RuleParseOutcome {
         negated,
         dir_only,
         anchored,
+        drive: None,
+        pattern: lower_pat,
+        has_slash,
+        fast,
+    })
+}
+
+/// Compiles a drive-scoped Windows absolute path rule (e.g. `D:\Games\Cache`, `C:\Temp\*.log`, `E:\`).
+fn parse_windows_drive_rule(drive_lower: u8, after_colon: &str, negated: bool) -> RuleParseOutcome {
+    if after_colon.contains(':') || after_colon.contains("***") {
+        return RuleParseOutcome::Invalid;
+    }
+    let normalized = after_colon.replace('\\', "/");
+    if normalized.contains("//") {
+        return RuleParseOutcome::Invalid;
+    }
+
+    let mut pat = normalized.strip_prefix('/').unwrap_or(&normalized);
+    if pat.is_empty() {
+        // Bare drive root like `E:\` or `E:/` excludes (or un-excludes) the entire volume.
+        return RuleParseOutcome::Valid(CompiledRule {
+            negated,
+            dir_only: false,
+            anchored: true,
+            drive: Some(drive_lower),
+            pattern: String::new(),
+            has_slash: false,
+            fast: RuleFastKind::DriveRoot,
+        });
+    }
+
+    let dir_only = if let Some(rest) = pat.strip_suffix('/') {
+        pat = rest;
+        true
+    } else {
+        false
+    };
+
+    if pat.is_empty() || pat == "." || pat == ".." {
+        return RuleParseOutcome::Invalid;
+    }
+    if pat.split('/').any(|seg| seg.is_empty() || seg == "." || seg == "..") {
+        return RuleParseOutcome::Invalid;
+    }
+
+    let lower_pat = pat.to_lowercase();
+    let has_slash = lower_pat.contains('/');
+    // In pasted Windows paths, `[` / `]` commonly appear literally in folder names (e.g. `D:\Music\[FLAC]`),
+    // whereas `*` and `?` are forbidden in Windows filenames and unambiguously indicate wildcard globs.
+    let has_wildcards = lower_pat.contains(['*', '?']);
+    let fast = if has_wildcards {
+        if !validate_glob_syntax(&lower_pat) {
+            return RuleParseOutcome::Invalid;
+        }
+        RuleFastKind::Glob
+    } else {
+        RuleFastKind::LiteralPath
+    };
+
+    RuleParseOutcome::Valid(CompiledRule {
+        negated,
+        dir_only,
+        anchored: true,
+        drive: Some(drive_lower),
         pattern: lower_pat,
         has_slash,
         fast,
@@ -310,23 +440,40 @@ fn normalize_rule_pattern(s: &str) -> String {
     out
 }
 
-/// Converts `C:\Foo\Bar\Baz.txt` -> `foo/bar/baz.txt`.
-fn normalize_windows_rel_path(full_path: &str) -> String {
+/// Converts `C:\Foo\Bar\Baz.txt` -> `(Some(b'c'), "foo/bar/baz.txt")`.
+fn normalize_windows_path(full_path: &str) -> (Option<u8>, String) {
     let mut p = full_path.trim();
     if let Some(rest) = p.strip_prefix(r"\\?\") {
         p = rest;
     }
     let bytes = p.as_bytes();
-    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+    let drive = if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        let d = bytes[0].to_ascii_lowercase();
         p = &p[2..];
-    }
+        Some(d)
+    } else {
+        None
+    };
     let trimmed = p.trim_matches(|c| c == '\\' || c == '/');
-    trimmed.replace('\\', "/").to_lowercase()
+    (drive, trimmed.replace('\\', "/").to_lowercase())
 }
 
-fn rule_matches(rule: &CompiledRule, rel_path: &str, is_dir: bool) -> bool {
-    // Zero-allocation fast paths for 99% of real-world `.gitignore` rules.
+fn rule_matches(rule: &CompiledRule, path_drive: Option<u8>, rel_path: &str, is_dir: bool) -> bool {
+    if let Some(rule_drive) = rule.drive {
+        if path_drive != Some(rule_drive) {
+            return false;
+        }
+    }
+    if rule.fast == RuleFastKind::DriveRoot {
+        return true;
+    }
+    if rel_path.is_empty() {
+        return false;
+    }
+
+    // Zero-allocation fast paths for 99% of real-world `.gitignore` and Windows path rules.
     match &rule.fast {
+        RuleFastKind::DriveRoot => return true,
         RuleFastKind::ExtensionSuffix(dot_ext) => {
             let basename = rel_path.rsplit('/').next().unwrap_or(rel_path);
             return basename.ends_with(dot_ext.as_str());
@@ -636,19 +783,74 @@ mod tests {
 [unclosed
 !
 [z-a]
-dangling\\
+\\
 ***bad***
-C:\\bad_drive_rule
+C:\\bad:colon
+\"C:\\unclosed_quote
 node_modules/
 !keep.log
 ";
         let m = IgnoreMatcher::parse(raw);
-        assert_eq!(m.skipped_count(), 6);
+        assert_eq!(m.skipped_count(), 7);
         assert_eq!(m.rule_count(), 3);
         assert!(m.is_excluded(r"D:\app\debug.log", false));
         assert!(!m.is_excluded(r"D:\app\keep.log", false));
         assert!(m.is_excluded(r"D:\proj\node_modules\pkg\index.js", false));
         assert!(!m.is_excluded(r"D:\proj\src\main.rs", false));
+    }
+
+    #[test]
+    fn supports_windows_paths_quoted_drive_scoped_trailing_backslash_and_negation() {
+        let raw = r#"
+D:\Games\Cache
+"C:\Program Files\My App"
+C:\Windows\Temp\
+D:\Downloads\[2026] Photos
+E:\
+D:\Logs\*.log
+!D:\Logs\keep.log
+!"C:\Program Files\My App\readme.txt"
+\\?\F:\Archive\Old
+AppData\Local\CrashDumps\
+"#;
+        let m = IgnoreMatcher::parse(raw);
+        assert_eq!(m.skipped_count(), 0);
+
+        // Drive-scoped folder without trailing backslash excludes folder + descendants on D: only
+        assert!(m.is_excluded(r"D:\Games\Cache", true));
+        assert!(m.is_excluded(r"d:\games\cache\shader.bin", false));
+        assert!(!m.is_excluded(r"D:\Games\Cache2\shader.bin", false));
+        assert!(!m.is_excluded(r"C:\Games\Cache\shader.bin", false));
+
+        // Explorer "Copy as path" quoted path with spaces + negated quoted exception
+        assert!(m.is_excluded(r"C:\Program Files\My App\app.exe", false));
+        assert!(!m.is_excluded(r"C:\Program Files\My App\readme.txt", false));
+        assert!(!m.is_excluded(r"D:\Program Files\My App\app.exe", false));
+
+        // Trailing backslash directory-only Windows path
+        assert!(m.is_excluded(r"C:\Windows\Temp", true));
+        assert!(m.is_excluded(r"C:\Windows\Temp\abc.dat", false));
+        assert!(!m.is_excluded(r"C:\Windows\Temp", false));
+
+        // Literal brackets in real Windows folder names
+        assert!(m.is_excluded(r"D:\Downloads\[2026] Photos\img.jpg", false));
+
+        // Whole volume exclusion (`E:\`)
+        assert!(m.is_excluded(r"E:\anything\file.txt", false));
+        assert!(m.is_excluded(r"E:\", true));
+        assert!(!m.is_excluded(r"F:\anything\file.txt", false));
+
+        // Drive-scoped wildcard + negation
+        assert!(m.is_excluded(r"D:\Logs\app.log", false));
+        assert!(!m.is_excluded(r"D:\Logs\keep.log", false));
+        assert!(!m.is_excluded(r"C:\Logs\app.log", false));
+
+        // Extended-length `\\?\` prefix
+        assert!(m.is_excluded(r"F:\Archive\Old\doc.pdf", false));
+
+        // Relative Windows backslash path with trailing `\` works cross-drive
+        assert!(m.is_excluded(r"C:\Users\L\AppData\Local\CrashDumps\a.dmp", false));
+        assert!(m.is_excluded(r"D:\Users\L\AppData\Local\CrashDumps\a.dmp", false));
     }
 
     #[test]

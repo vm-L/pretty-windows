@@ -82,22 +82,18 @@ pub fn normalize_path_key(path: &str) -> String {
 
 impl FileSearcherConfig {
     pub fn config_path() -> PathBuf {
-        let mut p = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("."));
-        p.set_file_name("FileSearcher.toml");
-        p
+        crate::system::portable_data_file_path("FileSearcher.toml")
     }
 
     pub fn ignore_path() -> PathBuf {
-        let mut p = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("."));
-        p.set_file_name("FileSearcher.ignore");
-        p
+        crate::system::portable_data_file_path("FileSearcher.ignore")
     }
 
-    /// Ensures `FileSearcher.ignore` exists on disk with default rules if missing.
+    /// Ensures `<exe_dir>/data/FileSearcher.ignore` exists on disk with default rules if missing.
     pub fn ensure_ignore_file() -> PathBuf {
         let path = Self::ignore_path();
         if !path.exists() {
-            let _ = std::fs::write(&path, DEFAULT_IGNORE_CONTENT);
+            let _ = crate::system::atomic_write_string(&path, DEFAULT_IGNORE_CONTENT);
         }
         path
     }
@@ -112,16 +108,7 @@ impl FileSearcherConfig {
 
     pub fn save(&self) {
         let path = Self::config_path();
-        let content = self.to_toml();
-        let tmp = path.with_extension("toml.tmp");
-        if std::fs::write(&tmp, &content).is_ok() {
-            if std::fs::rename(&tmp, &path).is_err() {
-                let _ = std::fs::write(&path, &content);
-                let _ = std::fs::remove_file(&tmp);
-            }
-        } else {
-            let _ = std::fs::write(&path, &content);
-        }
+        let _ = crate::system::atomic_write_string(&path, &self.to_toml());
     }
 
     pub fn is_pinned(&self, path: &str) -> bool {

@@ -48,7 +48,7 @@ src/
 ├── main.rs            # 应用入口：Per-Monitor DPI V2、OleInitialize (COM STA)、单实例 Mutex，启动 tray::run()
 ├── color.rs           # 跨平台色彩与像素算法（RGB/HSL、主题强调色校准、封面主色提取、盒式高斯模糊）
 ├── system/            # 共享系统能力、窗口 Z-order 守卫、跨栏防碰撞与单元测试
-│   ├── mod.rs         # 跨平台表面风格共享状态、Shell/遮挡分类、水平防碰撞纯函数及单元测试
+│   ├── mod.rs         # 跨平台表面风格共享状态、便携 data/ 持久化路径与旧配置迁移、水平防碰撞纯函数及单元测试
 │   ├── theme.rs       # [Windows] 任务栏深浅主题、透明效果开关、系统强调色与双模式开机自启
 │   ├── elevation.rs   # [Windows] 管理员权限探测、UAC 提权重启、Explorer 令牌降权启动、UIPI 放行与计划任务高权限自启
 │   ├── window_state.rs# [Windows] 窗口 ZBID 探测、全屏与遮挡抑制判定及后置背景锚点计算

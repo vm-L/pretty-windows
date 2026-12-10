@@ -145,15 +145,10 @@ impl TaskbarConfig {
     }
 }
 
-/// Resolves the portable configuration file path next to the current executable (`Taskbar.toml`).
+/// Resolves the portable configuration file path (`<exe_dir>/data/Taskbar.toml`).
 #[allow(dead_code)]
 pub fn portable_config_path() -> PathBuf {
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            return dir.join("Taskbar.toml");
-        }
-    }
-    PathBuf::from("Taskbar.toml")
+    crate::system::portable_data_file_path("Taskbar.toml")
 }
 
 #[cfg(test)]

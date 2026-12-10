@@ -68,8 +68,12 @@ pub fn help_sections() -> Vec<InfoSection> {
             ],
         },
         InfoSection {
-            title: "排除规则（.gitignore 格式）".into(),
+            title: "排除规则（.gitignore / Windows 路径）".into(),
             rows: vec![
+                InfoRow {
+                    key: r"D:\Games\Cache".into(),
+                    desc: "直接粘贴 Windows 路径（支持引号与末尾 \\）".into(),
+                },
                 InfoRow {
                     key: "*.tmp".into(),
                     desc: "排除所有指定扩展名文件".into(),

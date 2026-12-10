@@ -361,6 +361,42 @@ pub(crate) fn resolve_taskbar_bar_x(
     }
 }
 
+/// Subdirectory under the executable directory holding all persistent user data files
+/// (keeping `<exe_dir>` minimal with only runnable binaries for easy portable sharing).
+pub const PORTABLE_DATA_DIR_NAME: &str = "data";
+
+/// Resolves `<exe_dir>/data/<file_name>`, transparently migrating a legacy `<exe_dir>/<file_name>`
+/// file on first access so existing user settings are preserved without loss.
+pub fn resolve_portable_data_path(
+    exe_dir: &std::path::Path,
+    file_name: &str,
+) -> std::path::PathBuf {
+    let data_dir = exe_dir.join(PORTABLE_DATA_DIR_NAME);
+    let target = data_dir.join(file_name);
+    let legacy = exe_dir.join(file_name);
+    if !target.exists() && legacy.is_file() {
+        let migrated = std::fs::create_dir_all(&data_dir).is_ok()
+            && (std::fs::rename(&legacy, &target).is_ok()
+                || (std::fs::copy(&legacy, &target).is_ok()
+                    && std::fs::remove_file(&legacy).is_ok()));
+        if !migrated && !target.exists() {
+            return legacy;
+        }
+    }
+    target
+}
+
+/// Returns the portable persistent data path (`<exe_dir>/data/<file_name>`),
+/// automatically migrating any legacy file from `<exe_dir>/<file_name>`.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn portable_data_file_path(file_name: &str) -> std::path::PathBuf {
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+        .unwrap_or_else(|| std::path::PathBuf::from("."));
+    resolve_portable_data_path(&exe_dir, file_name)
+}
+
 /// Writes UTF-8 text atomically via a same-directory temporary file and rename.
 pub fn atomic_write_string(path: &std::path::Path, content: &str) -> std::io::Result<()> {
     static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -906,5 +942,36 @@ mod tests {
             r#"D:\Tools\PrettyWindows.exe"#
         ));
         assert!(!autostart_value_matches_exe("", r#"D:\Tools\PrettyWindows.exe"#));
+    }
+
+    #[test]
+    fn resolve_portable_data_path_migrates_legacy_and_preserves_existing_data() {
+        let root = std::env::temp_dir().join(format!(
+            "pretty_windows_data_dir_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        // 1. Fresh install: resolves to `<root>/data/Fresh.toml` without eagerly creating empty dir.
+        let fresh = resolve_portable_data_path(&root, "Fresh.toml");
+        assert_eq!(fresh, root.join("data").join("Fresh.toml"));
+        assert!(!root.join("data").exists());
+
+        // 2. Legacy file in root: automatically migrated into `<root>/data/`.
+        let legacy = root.join("Legacy.toml");
+        std::fs::write(&legacy, "enabled = true\n").unwrap();
+        let migrated = resolve_portable_data_path(&root, "Legacy.toml");
+        assert_eq!(migrated, root.join("data").join("Legacy.toml"));
+        assert!(!legacy.exists());
+        assert_eq!(std::fs::read_to_string(&migrated).unwrap(), "enabled = true\n");
+
+        // 3. Existing file in `data/` takes precedence over any stale root copy.
+        std::fs::write(&legacy, "enabled = false\n").unwrap();
+        let kept = resolve_portable_data_path(&root, "Legacy.toml");
+        assert_eq!(kept, migrated);
+        assert_eq!(std::fs::read_to_string(&kept).unwrap(), "enabled = true\n");
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -10,9 +10,9 @@ use crate::ui::{
 #[cfg_attr(not(windows), allow(dead_code))]
 pub const TRAY_MENU_WIDTH_DIP: f32 = 172.0;
 
-/// Logical width of cascading tray submenu cards (DeskBox & TaskbarStyle) in DIPs.
+/// Logical width of cascading tray submenu cards (DeskBox, FileSearcher & TaskbarStyle) in DIPs.
 #[cfg_attr(not(windows), allow(dead_code))]
-pub const TRAY_SUBMENU_WIDTH_DIP: f32 = 168.0;
+pub const TRAY_SUBMENU_WIDTH_DIP: f32 = 184.0;
 
 /// Interactive rows exposed in the primary system tray Liquid Glass popup.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
