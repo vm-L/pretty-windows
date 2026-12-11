@@ -525,6 +525,122 @@ impl TrayMenuInner {
                     );
                 }
             }
+            DeskBoxTrayAction::NewCollection => {
+                // Rounded card with centered '+' glyph
+                let frame = D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        left: cx - 4.7 * s,
+                        top: cy - 4.3 * s,
+                        right: cx + 4.7 * s,
+                        bottom: cy + 4.3 * s,
+                    },
+                    radiusX: 1.8 * s,
+                    radiusY: 1.8 * s,
+                };
+                self.rt.DrawRoundedRectangle(&frame, brush, 1.25 * s, stroke);
+                self.rt.DrawLine(
+                    D2D_POINT_2F { x: cx - 2.1 * s, y: cy },
+                    D2D_POINT_2F { x: cx + 2.1 * s, y: cy },
+                    brush,
+                    1.25 * s,
+                    stroke,
+                );
+                self.rt.DrawLine(
+                    D2D_POINT_2F { x: cx, y: cy - 2.1 * s },
+                    D2D_POINT_2F { x: cx, y: cy + 2.1 * s },
+                    brush,
+                    1.25 * s,
+                    stroke,
+                );
+            }
+            DeskBoxTrayAction::NewFolderPortal => {
+                // Folder outline with top tab + small '+' inside
+                if let Ok(path) = self.d2d_factory.CreatePathGeometry() {
+                    if let Ok(sink) = path.Open() {
+                        sink.BeginFigure(
+                            D2D_POINT_2F { x: cx - 4.8 * s, y: cy - 2.5 * s },
+                            D2D1_FIGURE_BEGIN_HOLLOW,
+                        );
+                        sink.AddLine(D2D_POINT_2F { x: cx - 4.8 * s, y: cy - 4.0 * s });
+                        sink.AddLine(D2D_POINT_2F { x: cx - 1.2 * s, y: cy - 4.0 * s });
+                        sink.AddLine(D2D_POINT_2F { x: cx + 0.1 * s, y: cy - 2.5 * s });
+                        sink.AddLine(D2D_POINT_2F { x: cx + 4.8 * s, y: cy - 2.5 * s });
+                        sink.AddLine(D2D_POINT_2F { x: cx + 4.8 * s, y: cy + 4.0 * s });
+                        sink.AddLine(D2D_POINT_2F { x: cx - 4.8 * s, y: cy + 4.0 * s });
+                        sink.EndFigure(
+                            windows::Win32::Graphics::Direct2D::Common::D2D1_FIGURE_END_CLOSED,
+                        );
+                        let _ = sink.Close();
+                        self.rt.DrawGeometry(&path, brush, 1.2 * s, stroke);
+                    }
+                }
+                self.rt.DrawLine(
+                    D2D_POINT_2F { x: cx - 1.7 * s, y: cy + 0.8 * s },
+                    D2D_POINT_2F { x: cx + 1.7 * s, y: cy + 0.8 * s },
+                    brush,
+                    1.2 * s,
+                    stroke,
+                );
+                self.rt.DrawLine(
+                    D2D_POINT_2F { x: cx, y: cy - 0.9 * s },
+                    D2D_POINT_2F { x: cx, y: cy + 2.5 * s },
+                    brush,
+                    1.2 * s,
+                    stroke,
+                );
+            }
+            DeskBoxTrayAction::NewTodoNote => {
+                // Rounded checklist card with check-tick + two todo lines
+                let frame = D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        left: cx - 4.5 * s,
+                        top: cy - 4.7 * s,
+                        right: cx + 4.5 * s,
+                        bottom: cy + 4.7 * s,
+                    },
+                    radiusX: 1.7 * s,
+                    radiusY: 1.7 * s,
+                };
+                self.rt.DrawRoundedRectangle(&frame, brush, 1.2 * s, stroke);
+                // Top checklist tick + line
+                self.rt.DrawLine(
+                    D2D_POINT_2F { x: cx - 2.9 * s, y: cy - 1.6 * s },
+                    D2D_POINT_2F { x: cx - 2.0 * s, y: cy - 0.7 * s },
+                    brush,
+                    1.15 * s,
+                    stroke,
+                );
+                self.rt.DrawLine(
+                    D2D_POINT_2F { x: cx - 2.0 * s, y: cy - 0.7 * s },
+                    D2D_POINT_2F { x: cx - 0.5 * s, y: cy - 2.4 * s },
+                    brush,
+                    1.15 * s,
+                    stroke,
+                );
+                self.rt.DrawLine(
+                    D2D_POINT_2F { x: cx + 0.7 * s, y: cy - 1.5 * s },
+                    D2D_POINT_2F { x: cx + 2.8 * s, y: cy - 1.5 * s },
+                    brush,
+                    1.15 * s,
+                    stroke,
+                );
+                // Bottom bullet + line
+                self.rt.FillEllipse(
+                    &D2D1_ELLIPSE {
+                        point: D2D_POINT_2F { x: cx - 1.9 * s, y: cy + 1.9 * s },
+                        radiusX: 0.8 * s,
+                        radiusY: 0.8 * s,
+                    },
+                    brush,
+                );
+                self.rt.DrawLine(
+                    D2D_POINT_2F { x: cx + 0.1 * s, y: cy + 1.9 * s },
+                    D2D_POINT_2F { x: cx + 2.8 * s, y: cy + 1.9 * s },
+                    brush,
+                    1.15 * s,
+                    stroke,
+                );
+            }
             DeskBoxTrayAction::LockAll | DeskBoxTrayAction::UnlockAll => {
                 // Identical centered lock body + keyhole dot for both actions; only the shackle
                 // state differs (closed arch vs. same-radius arch swung open around its right pivot).

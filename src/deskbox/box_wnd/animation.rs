@@ -209,7 +209,15 @@ impl BoxInner {
         if !expanded
             && matches!(
                 self.hover,
-                Some(HoverTarget::Item(_) | HoverTarget::ItemRemove(_))
+                Some(
+                    HoverTarget::Item(_)
+                        | HoverTarget::ItemRemove(_)
+                        | HoverTarget::TodoCheckbox(_)
+                        | HoverTarget::TodoEdit(_)
+                        | HoverTarget::TodoDelete(_)
+                        | HoverTarget::TodoRow(_)
+                        | HoverTarget::TodoAddButton
+                )
             )
         {
             self.hover = None;
@@ -249,7 +257,6 @@ impl BoxInner {
                 Some(
                     HoverTarget::BackButton
                         | HoverTarget::SearchClearButton
-                        | HoverTarget::NewButton
                         | HoverTarget::SortButton
                         | HoverTarget::ViewButton
                         | HoverTarget::LockButton
@@ -263,7 +270,6 @@ impl BoxInner {
         };
         if in_header {
             let cur_menu_target = match layout.hit_test(pt.x as f32, pt.y as f32) {
-                BoxHitZone::NewButton => Some(HoverTarget::NewButton),
                 BoxHitZone::SortButton => Some(HoverTarget::SortButton),
                 BoxHitZone::ViewButton => Some(HoverTarget::ViewButton),
                 _ => None,

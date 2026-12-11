@@ -65,7 +65,7 @@ pub struct TrayMenuLayout {
     pub autostart_rect: RectF,
     pub exit_rect: RectF,
     pub sub_style_rects: [RectF; 5],
-    pub sub_deskbox_rects: [RectF; 9],
+    pub sub_deskbox_rects: [RectF; 12],
     pub sub_filesearcher_rects: [RectF; 4],
 }
 
@@ -83,8 +83,12 @@ impl TrayMenuLayout {
 
         let pri_h = inner * 2.0 + rh * 7.0 + gap * 5.0 + div_h;
         let sub_style_h = inner * 2.0 + rh * 5.0 + gap * 4.0;
-        // DeskBox submenu groups: [ToggleEnabled, ToggleHideDesktopIcons] | [AutoFitAll, LockAll, UnlockAll] | [4 ViewModes]
-        let sub_db_h = inner * 2.0 + rh * 9.0 + gap * 6.0 + div_h * 2.0;
+        // DeskBox submenu groups:
+        // [ToggleEnabled, ToggleHideDesktopIcons]
+        // | [NewCollection, NewFolderPortal, NewTodoNote]
+        // | [AutoFitAll, LockAll, UnlockAll]
+        // | [4 ViewModes]
+        let sub_db_h = inner * 2.0 + rh * 12.0 + gap * 8.0 + div_h * 3.0;
         // FileSearcher submenu groups: [ToggleEnabled] | [Hotkey, ExcludeRules, Help]
         let sub_fs_h = inner * 2.0 + rh * 4.0 + gap * 2.0 + div_h;
         let max_card_h = pri_h.max(sub_style_h).max(sub_db_h).max(sub_fs_h);
@@ -182,10 +186,14 @@ impl TrayMenuLayout {
         }
 
         let mut db_y = sub_deskbox_rect.top + inner;
-        let mut sub_deskbox_rects = [RectF::new(0.0, 0.0, 0.0, 0.0); 9];
+        let mut sub_deskbox_rects = [RectF::new(0.0, 0.0, 0.0, 0.0); 12];
         for (idx, r) in sub_deskbox_rects.iter_mut().enumerate() {
             *r = RectF::new(sx0, db_y, sx1, db_y + rh);
-            db_y += rh + if idx == 1 || idx == 4 { div_h } else { gap };
+            db_y += rh + if idx == 1 || idx == 4 || idx == 7 {
+                div_h
+            } else {
+                gap
+            };
         }
 
         let mut fs_y = sub_filesearcher_rect.top + inner;
@@ -246,7 +254,7 @@ impl TrayMenuLayout {
         ]
     }
 
-    pub fn sub_deskbox_rows(&self) -> [(DeskBoxTrayAction, RectF); 9] {
+    pub fn sub_deskbox_rows(&self) -> [(DeskBoxTrayAction, RectF); 12] {
         [
             (DeskBoxTrayAction::ALL[0], self.sub_deskbox_rects[0]),
             (DeskBoxTrayAction::ALL[1], self.sub_deskbox_rects[1]),
@@ -257,6 +265,9 @@ impl TrayMenuLayout {
             (DeskBoxTrayAction::ALL[6], self.sub_deskbox_rects[6]),
             (DeskBoxTrayAction::ALL[7], self.sub_deskbox_rects[7]),
             (DeskBoxTrayAction::ALL[8], self.sub_deskbox_rects[8]),
+            (DeskBoxTrayAction::ALL[9], self.sub_deskbox_rects[9]),
+            (DeskBoxTrayAction::ALL[10], self.sub_deskbox_rects[10]),
+            (DeskBoxTrayAction::ALL[11], self.sub_deskbox_rects[11]),
         ]
     }
 
@@ -610,14 +621,14 @@ mod tests {
                 assert!(layout.sub_style_rects[4].bottom <= layout.sub_style_rect.bottom);
 
                 for (idx, pair) in layout.sub_deskbox_rects.windows(2).enumerate() {
-                    let expected_gap = if idx == 1 || idx == 4 {
+                    let expected_gap = if idx == 1 || idx == 4 || idx == 7 {
                         DIVIDER_H_DIP * s
                     } else {
                         ROW_GAP_DIP * s
                     };
                     assert!((pair[1].top - pair[0].bottom - expected_gap).abs() < 0.05);
                 }
-                assert!(layout.sub_deskbox_rects[8].bottom <= layout.sub_deskbox_rect.bottom);
+                assert!(layout.sub_deskbox_rects[11].bottom <= layout.sub_deskbox_rect.bottom);
             }
         }
     }
@@ -681,25 +692,44 @@ mod tests {
         assert!(layout.visible_contains(sx, db_row2_y, Some(TraySubmenuKind::DeskBox)));
         assert_eq!(
             layout.hit_test(sx, db_row2_y, Some(TraySubmenuKind::DeskBox)),
-            Some(TrayMenuHover::SubDeskBox(DeskBoxTrayAction::AutoFitAll))
+            Some(TrayMenuHover::SubDeskBox(DeskBoxTrayAction::NewCollection))
         );
         let db_row3_y = (layout.sub_deskbox_rects[3].top + layout.sub_deskbox_rects[3].bottom) * 0.5;
         assert!(layout.visible_contains(sx, db_row3_y, Some(TraySubmenuKind::DeskBox)));
         assert_eq!(
             layout.hit_test(sx, db_row3_y, Some(TraySubmenuKind::DeskBox)),
-            Some(TrayMenuHover::SubDeskBox(DeskBoxTrayAction::LockAll))
+            Some(TrayMenuHover::SubDeskBox(DeskBoxTrayAction::NewFolderPortal))
         );
         let db_row4_y = (layout.sub_deskbox_rects[4].top + layout.sub_deskbox_rects[4].bottom) * 0.5;
         assert!(layout.visible_contains(sx, db_row4_y, Some(TraySubmenuKind::DeskBox)));
         assert_eq!(
             layout.hit_test(sx, db_row4_y, Some(TraySubmenuKind::DeskBox)),
+            Some(TrayMenuHover::SubDeskBox(DeskBoxTrayAction::NewTodoNote))
+        );
+        let db_row5_y = (layout.sub_deskbox_rects[5].top + layout.sub_deskbox_rects[5].bottom) * 0.5;
+        assert!(layout.visible_contains(sx, db_row5_y, Some(TraySubmenuKind::DeskBox)));
+        assert_eq!(
+            layout.hit_test(sx, db_row5_y, Some(TraySubmenuKind::DeskBox)),
+            Some(TrayMenuHover::SubDeskBox(DeskBoxTrayAction::AutoFitAll))
+        );
+        let db_row6_y = (layout.sub_deskbox_rects[6].top + layout.sub_deskbox_rects[6].bottom) * 0.5;
+        assert!(layout.visible_contains(sx, db_row6_y, Some(TraySubmenuKind::DeskBox)));
+        assert_eq!(
+            layout.hit_test(sx, db_row6_y, Some(TraySubmenuKind::DeskBox)),
+            Some(TrayMenuHover::SubDeskBox(DeskBoxTrayAction::LockAll))
+        );
+        let db_row7_y = (layout.sub_deskbox_rects[7].top + layout.sub_deskbox_rects[7].bottom) * 0.5;
+        assert!(layout.visible_contains(sx, db_row7_y, Some(TraySubmenuKind::DeskBox)));
+        assert_eq!(
+            layout.hit_test(sx, db_row7_y, Some(TraySubmenuKind::DeskBox)),
             Some(TrayMenuHover::SubDeskBox(DeskBoxTrayAction::UnlockAll))
         );
-        let db_row8_y = (layout.sub_deskbox_rects[8].top + layout.sub_deskbox_rects[8].bottom) * 0.5;
-        assert!(layout.visible_contains(sx, db_row8_y, Some(TraySubmenuKind::DeskBox)));
+        let db_row11_y =
+            (layout.sub_deskbox_rects[11].top + layout.sub_deskbox_rects[11].bottom) * 0.5;
+        assert!(layout.visible_contains(sx, db_row11_y, Some(TraySubmenuKind::DeskBox)));
         assert_eq!(
-            layout.hit_test(sx, db_row8_y, Some(TraySubmenuKind::DeskBox)),
-            Some(TrayMenuHover::SubDeskBox(DeskBoxTrayAction::ALL[8]))
+            layout.hit_test(sx, db_row11_y, Some(TraySubmenuKind::DeskBox)),
+            Some(TrayMenuHover::SubDeskBox(DeskBoxTrayAction::ALL[11]))
         );
         // Outside the shorter 5-row TaskbarStyle card remains click-through
         let above_style_y = layout.sub_style_rect.top - 8.0;

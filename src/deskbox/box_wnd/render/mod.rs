@@ -33,6 +33,9 @@ impl BoxInner {
         if self.is_edge_tucked() {
             return self.render_tucked_edge_tab();
         }
+        if self.is_todo_note() {
+            self.refresh_todo_row_heights();
+        }
         let layout = self.current_layout();
         let s = layout.scale;
         // Keep the DIB surface at the full animation envelope height during collapse/expand so

@@ -16,7 +16,8 @@ pub use tooltip::BoxTooltip;
 
 use state::{
     AnimBodyCacheKey, BoxDisplayItem, BoxInner, BoxWndUserData, ChromeCacheKey, DirScanPayload,
-    DragAction, HighResTimerGuard, HoverTarget, InlineEditMode, DESKBOX_GLASS_REF_H_DIP,
+    DragAction, HighResTimerGuard, HoverTarget, InlineEditMode, TodoDisplaySlot,
+    DESKBOX_GLASS_REF_H_DIP,
 };
 
 use super::config::{BoxKind, BoxViewMode, DeskBoxSpec};
@@ -25,9 +26,7 @@ use super::desktop::{
 };
 use super::dnd::{BoxDropTarget, DropTargetShared};
 use super::icons::{IconService, RtIconBitmaps};
-use super::layout::{
-    compute_auto_fit_size_dip, BOX_HEADER_H_DIP, BOX_MIN_HEIGHT_DIP, BOX_MIN_WIDTH_DIP,
-};
+use super::layout::{BOX_HEADER_H_DIP, BOX_MIN_HEIGHT_DIP, BOX_MIN_WIDTH_DIP};
 use super::snap::{
     compute_edge_drawer_window_bounds, detect_dock_edge, BoxRectPx, ChainBoxNode,
 };
@@ -70,8 +69,8 @@ pub const WM_APP_DESKBOX_MENU_ACTION: u32 = WM_APP + 63;
 pub const WM_APP_DESKBOX_HOST_CMD: u32 = WM_APP + 64;
 pub const WM_APP_DESKBOX_ZORDER_SYNC: u32 = WM_APP + 65;
 pub const WM_APP_DESKBOX_DIR_LOADED: u32 = WM_APP + 66;
+pub const WM_APP_DESKBOX_DESKTOP_DBLCLK: u32 = WM_APP + 67;
 
-pub const HOST_CMD_NEW_COLLECTION: usize = 1;
 pub const HOST_CMD_NEW_FOLDER_PORTAL: usize = 2;
 pub const HOST_CMD_DELETE_BOX: usize = 3;
 pub const HOST_CMD_PERSIST_CONFIG: usize = 4;
@@ -268,17 +267,23 @@ impl BoxWnd {
 
             let drop_shared = Arc::new(DropTargetShared::new(spec.kind == BoxKind::Collection));
 
-            let drop_target: IDropTarget =
-                BoxDropTarget::new(box_hwnd, WM_APP_DESKBOX_DROP, Arc::clone(&drop_shared)).into();
-            // When running elevated, Windows UIPI blocks medium-integrity OLE `IDropTarget` drops,
-            // while `RegisterDragDrop` suppresses `WM_DROPFILES`. Fall back to `DragAcceptFiles` +
-            // `allow_drag_drop_uipi` when elevated so Explorer/Desktop drag-in still works!
-            let dnd_registered = if crate::system::is_process_elevated() {
-                crate::system::allow_drag_drop_uipi(box_hwnd);
-                windows::Win32::UI::Shell::DragAcceptFiles(box_hwnd, true);
+            // Disable external file drop completely on TodoNote cards.
+            let dnd_registered = if spec.kind == BoxKind::TodoNote {
                 false
             } else {
-                RegisterDragDrop(box_hwnd, &drop_target).is_ok()
+                let drop_target: IDropTarget =
+                    BoxDropTarget::new(box_hwnd, WM_APP_DESKBOX_DROP, Arc::clone(&drop_shared))
+                        .into();
+                // When running elevated, Windows UIPI blocks medium-integrity OLE `IDropTarget` drops,
+                // while `RegisterDragDrop` suppresses `WM_DROPFILES`. Fall back to `DragAcceptFiles` +
+                // `allow_drag_drop_uipi` when elevated so Explorer/Desktop drag-in still works!
+                if crate::system::is_process_elevated() {
+                    crate::system::allow_drag_drop_uipi(box_hwnd);
+                    windows::Win32::UI::Shell::DragAcceptFiles(box_hwnd, true);
+                    false
+                } else {
+                    RegisterDragDrop(box_hwnd, &drop_target).is_ok()
+                }
             };
 
             let initial_edge_auto_hide = spec.edge_auto_hide;
@@ -345,9 +350,14 @@ impl BoxWnd {
                 cached_grid_fmt: None,
                 cached_list_fmt: None,
                 cached_hint_fmt: None,
+                cached_note_fmt: None,
                 text_layout_cache: HashMap::new(),
                 all_items: Vec::new(),
                 items: Vec::new(),
+                visible_todo_slots: Vec::new(),
+                todo_row_heights_px: Vec::new(),
+                todo_heights_key: None,
+                todo_inline_draft_text: String::new(),
                 nav_stack: Vec::new(),
                 dir_manual_orders: HashMap::new(),
                 selected: HashSet::new(),
@@ -522,18 +532,7 @@ impl BoxWnd {
         let margin = (6.0 * s).round();
         let work_w_dip = ((mon.work.right - mon.work.left).max(260) as f32 - margin * 2.0) / s;
         let work_h_dip = ((mon.work.bottom - mon.work.top).max(220) as f32 - margin * 2.0) / s;
-        let min_header_w_dip = st.measure_header_min_width_dip();
-        let preferred_list_w_dip = st.measure_compact_list_width_dip();
-        let (fit_w_dip, fit_h_dip) = compute_auto_fit_size_dip(
-            st.items.len(),
-            st.spec.view_mode,
-            st.spec.auto_hide_header,
-            st.spec.w_dip,
-            min_header_w_dip,
-            preferred_list_w_dip,
-            work_w_dip,
-            work_h_dip,
-        );
+        let (fit_w_dip, fit_h_dip) = st.compute_box_auto_fit_size_dip(work_w_dip, work_h_dip);
         let target_rest_w = (fit_w_dip.max(BOX_MIN_WIDTH_DIP) * s).round() as i32;
         let target_rest_h = if st.spec.collapsed {
             (BOX_HEADER_H_DIP * s).round() as i32

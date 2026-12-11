@@ -93,7 +93,7 @@ src/
 │   └── search_wnd/    # [Windows] 基于 FloatingSurface 的居中 Spotlight 浮窗（含隐藏 EDIT 中文 IME 代理）
 ├── deskbox/           # 独立的桌面收纳模块（仅依赖 crate::color / crate::ui / crate::system）
 │   ├── mod.rs         # DeskBoxController 生命周期、配置协调、桌面图标护卫与宿主消息命令分发
-│   ├── config.rs      # DeskBox.toml 持久化配置、BoxKind（自由收纳格/关联文件夹格）与 Tray 动作枚举
+│   ├── config.rs      # DeskBox.toml 持久化配置、BoxKind（自由收纳格/关联文件夹格/便签）、NoteDensity 与 Tray 动作枚举
 │   ├── layout/        # 跨平台四视图网格/列表布局、自适应尺寸、工作区钳位与单元测试
 │   │   ├── mod.rs     # 几何常量、命中区枚举、DeskBoxLayout 核心布局计算与命中测试
 │   │   ├── sizing.rs  # 滚动测算、自适应尺寸、可见格生成与多屏工作区钳位
@@ -104,7 +104,7 @@ src/
 │   │   ├── elastic.rs # 拖拽缩放与批量自适应的弹性相邻链推拉引擎
 │   │   └── tests.rs   # 磁吸、避让、贴边抽屉与锁定格弹性链单元测试
 │   ├── snap_overlay.rs# [Windows] 拖拽/缩放磁吸辅助线穿透浮窗
-│   ├── desktop.rs     # [Windows] Progman/WorkerW 底层挂载、SysListView32 无损隐藏护卫、目录选择器与 Shell 文件操作
+│   ├── desktop.rs     # [Windows] Progman/WorkerW 底层挂载、SysListView32 无损隐藏护卫、双击桌面空白切换钩子与 Shell 文件操作
 │   ├── icons.rs       # [Windows] 异步纯系统高清图标提取（SHGetFileInfoW + SHIL_JUMBO/EXTRALARGE）与共享 LRU 缓存
 │   ├── watcher.rs     # [Windows] FolderPortal 异步防抖 ReadDirectoryChangesW 目录监听
 │   ├── dnd.rs         # [Windows] 双向 OLE 拖放（IDropTarget 收纳与 DoDragDrop 拖出，Collection 强制 Copy）

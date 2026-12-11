@@ -98,28 +98,77 @@ pub fn decide_deskbox_zorder(
     }
 }
 
+/// Pure double-click detector for empty-desktop icon visibility toggling.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(not(windows), allow(dead_code))]
+pub struct DesktopDoubleClickDetector {
+    last_click: Option<(i32, i32, u32)>,
+}
+
+impl DesktopDoubleClickDetector {
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub const fn from_last(x: i32, y: i32, time_ms: u32) -> Self {
+        Self {
+            last_click: Some((x, y, time_ms)),
+        }
+    }
+
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub const fn last_click(&self) -> Option<(i32, i32, u32)> {
+        self.last_click
+    }
+
+    /// Records a primary click at `(x, y)` with millisecond timestamp `time_ms`.
+    /// Returns `true` when it pairs with the previous click within `(max_interval_ms, max_dx, max_dy)`
+    /// and clears the stored click so a rapid 3rd click starts a fresh pair.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn record_click(
+        &mut self,
+        x: i32,
+        y: i32,
+        time_ms: u32,
+        max_interval_ms: u32,
+        max_dx: i32,
+        max_dy: i32,
+    ) -> bool {
+        let max_dx = max_dx.max(1);
+        let max_dy = max_dy.max(1);
+        if let Some((px, py, pt)) = self.last_click {
+            let dt = time_ms.wrapping_sub(pt);
+            if dt <= max_interval_ms && (x - px).abs() <= max_dx && (y - py).abs() <= max_dy {
+                self.last_click = None;
+                return true;
+            }
+        }
+        self.last_click = Some((x, y, time_ms));
+        false
+    }
+}
+
 #[cfg(windows)]
 pub use win::{
     pick_folder_for_new_portal, DeskBoxController, HOST_CMD_NEW_FOLDER_PORTAL,
-    WM_APP_DESKBOX_HOST_CMD, WM_APP_DESKBOX_ZORDER_SYNC,
+    WM_APP_DESKBOX_DESKTOP_DBLCLK, WM_APP_DESKBOX_HOST_CMD, WM_APP_DESKBOX_ZORDER_SYNC,
 };
 
 #[cfg(windows)]
 mod win {
     use super::box_wnd::{
         BatchAutoFitInfo, BoxContextMenu, BoxTooltip, BoxWnd, PeerRegistry, HOST_CMD_DELETE_BOX,
-        HOST_CMD_NEW_COLLECTION, HOST_CMD_PERSIST_CONFIG, WM_APP_DESKBOX_MENU_ACTION,
+        HOST_CMD_PERSIST_CONFIG, WM_APP_DESKBOX_MENU_ACTION,
     };
     pub use super::box_wnd::{
-        HOST_CMD_NEW_FOLDER_PORTAL, WM_APP_DESKBOX_HOST_CMD, WM_APP_DESKBOX_ZORDER_SYNC,
+        HOST_CMD_NEW_FOLDER_PORTAL, WM_APP_DESKBOX_DESKTOP_DBLCLK, WM_APP_DESKBOX_HOST_CMD,
+        WM_APP_DESKBOX_ZORDER_SYNC,
     };
     use super::config::{
-        load_or_create, portable_config_path, save_config, BoxViewMode, DeskBoxConfig, DeskBoxSpec,
-        DeskBoxTrayAction,
+        load_or_create, portable_config_path, save_config, BoxKind, BoxViewMode, DeskBoxConfig,
+        DeskBoxSpec, DeskBoxTrayAction,
     };
     use super::desktop::{
-        clear_zorder_notify_pending, find_desktop_defview_host, pick_folder_dialog,
-        resolve_monitor_info, DeskBoxZOrderEventHook, DesktopIconGuard, DesktopZOrderScan,
+        clear_zorder_notify_pending, find_desktop_defview_host, is_empty_desktop_point,
+        pick_folder_dialog, resolve_monitor_info, DeskBoxZOrderEventHook, DesktopDoubleClickHook,
+        DesktopIconGuard, DesktopZOrderScan,
     };
     use super::icons::IconService;
     use super::layout::clamp_box_bounds_to_work_area;
@@ -163,6 +212,7 @@ mod win {
         peer_rects: PeerRegistry,
         desktop_icons: DesktopIconGuard,
         zorder_hook: DeskBoxZOrderEventHook,
+        desktop_dblclk_hook: DesktopDoubleClickHook,
         boxes: Vec<BoxWnd>,
         surface_style: GlassSurfaceStyle,
         light_glass: bool,
@@ -210,6 +260,7 @@ mod win {
                 peer_rects,
                 desktop_icons: DesktopIconGuard::default(),
                 zorder_hook: DeskBoxZOrderEventHook::default(),
+                desktop_dblclk_hook: DesktopDoubleClickHook::default(),
                 boxes: Vec::new(),
                 surface_style,
                 light_glass,
@@ -260,11 +311,12 @@ mod win {
                 && (self.surface_style == GlassSurfaceStyle::LiquidGlass || followup)
         }
 
-        pub fn handle_tray_action(&mut self, action: DeskBoxTrayAction) {
+        pub fn handle_tray_action(&mut self, action: DeskBoxTrayAction) -> bool {
             match action {
                 DeskBoxTrayAction::ToggleEnabled => {
                     let next = !self.config.enabled;
                     self.set_enabled(next);
+                    false
                 }
                 DeskBoxTrayAction::ToggleHideDesktopIcons => {
                     self.config.hide_desktop_icons = !self.config.hide_desktop_icons;
@@ -272,6 +324,24 @@ mod win {
                         self.desktop_icons.set_hidden(self.config.hide_desktop_icons);
                     }
                     self.save();
+                    false
+                }
+                DeskBoxTrayAction::NewCollection => {
+                    self.config.enabled = true;
+                    if self.boxes.is_empty() && !self.config.boxes.is_empty() {
+                        self.spawn_all_configured_boxes();
+                    }
+                    self.create_collection_box("新建收纳格".to_string());
+                    false
+                }
+                DeskBoxTrayAction::NewFolderPortal => true,
+                DeskBoxTrayAction::NewTodoNote => {
+                    self.config.enabled = true;
+                    if self.boxes.is_empty() && !self.config.boxes.is_empty() {
+                        self.spawn_all_configured_boxes();
+                    }
+                    self.create_todo_note_box("新建便签".to_string());
+                    false
                 }
                 DeskBoxTrayAction::AutoFitAll => {
                     if self.config.enabled && !self.boxes.is_empty() {
@@ -279,6 +349,7 @@ mod win {
                         self.sync_specs_from_windows();
                         self.save();
                     }
+                    false
                 }
                 DeskBoxTrayAction::LockAll => {
                     for spec in &mut self.config.boxes {
@@ -289,6 +360,7 @@ mod win {
                     }
                     self.sync_specs_from_windows();
                     self.save();
+                    false
                 }
                 DeskBoxTrayAction::UnlockAll => {
                     for spec in &mut self.config.boxes {
@@ -299,17 +371,23 @@ mod win {
                     }
                     self.sync_specs_from_windows();
                     self.save();
+                    false
                 }
                 DeskBoxTrayAction::SetDefaultView(mode) => {
                     self.config.default_view_mode = mode;
                     for spec in &mut self.config.boxes {
-                        spec.view_mode = mode;
+                        if spec.kind != BoxKind::TodoNote {
+                            spec.view_mode = mode;
+                        }
                     }
                     for b in &mut self.boxes {
-                        b.set_view_mode(mode);
+                        if b.spec().kind != BoxKind::TodoNote {
+                            b.set_view_mode(mode);
+                        }
                     }
                     self.sync_specs_from_windows();
                     self.save();
+                    false
                 }
             }
         }
@@ -318,12 +396,6 @@ mod win {
         /// Returns `true` if the tray host needs to open the folder picker dialog (`HOST_CMD_NEW_FOLDER_PORTAL`).
         pub fn handle_host_cmd(&mut self, cmd: usize, box_id: u64) -> bool {
             match cmd {
-                HOST_CMD_NEW_COLLECTION => {
-                    self.config.enabled = true;
-                    self.create_collection_box("新建收纳格".to_string());
-                    self.sync_zorder_hook();
-                    false
-                }
                 HOST_CMD_NEW_FOLDER_PORTAL => true,
                 HOST_CMD_DELETE_BOX => {
                     self.delete_box_by_id(box_id);
@@ -409,6 +481,26 @@ mod win {
             }
         }
 
+        /// Toggles system desktop icon visibility when the user double-clicks empty desktop space.
+        /// Returns `true` when visibility state actually toggled.
+        pub fn handle_desktop_double_click(&mut self, screen_x: i32, screen_y: i32) -> bool {
+            if !self.config.enabled {
+                return false;
+            }
+            let pt = windows::Win32::Foundation::POINT {
+                x: screen_x,
+                y: screen_y,
+            };
+            if !is_empty_desktop_point(pt) {
+                return false;
+            }
+            self.config.hide_desktop_icons = !self.config.hide_desktop_icons;
+            self.desktop_icons.set_hidden(self.config.hide_desktop_icons);
+            self.sync_zorder_now();
+            self.save();
+            true
+        }
+
         pub fn sync_zorder_now(&mut self) {
             clear_zorder_notify_pending();
             if !self.needs_timer() {
@@ -479,6 +571,8 @@ mod win {
         pub fn shutdown_and_restore(&mut self) {
             self.zorder_hook
                 .set_active(false, self.host_hwnd, WM_APP_DESKBOX_ZORDER_SYNC);
+            self.desktop_dblclk_hook
+                .set_active(false, self.host_hwnd, WM_APP_DESKBOX_DESKTOP_DBLCLK);
             self.sync_specs_from_windows();
             if self.config.enabled {
                 let _ = save_config(&self.config_path, &self.config);
@@ -545,6 +639,28 @@ mod win {
             }
         }
 
+        fn create_todo_note_box(&mut self, title: String) {
+            let mon = resolve_monitor_info("");
+            let (ox, oy) = DeskBoxConfig::default_cascade_origin(
+                self.config.boxes.len(),
+                mon.work.left,
+                mon.work.top,
+                mon.work.right,
+                mon.work.bottom,
+                mon.dpi,
+            );
+            let id = self.config.alloc_box_id();
+            let mut spec = DeskBoxSpec::new_todo_note(id, title, ox, oy);
+            spec.monitor_id = mon.monitor_id.clone();
+            self.place_spec_without_overlap(&mut spec, mon.work, mon.dpi);
+            if self.spawn_one_box(spec.clone()) {
+                self.config.boxes.push(spec);
+                self.desktop_icons.set_hidden(self.config.hide_desktop_icons);
+                self.sync_zorder_hook();
+                self.save();
+            }
+        }
+
         fn delete_box_by_id(&mut self, box_id: u64) {
             self.box_menu.hide();
             if let Ok(mut tip) = self.box_tooltip.try_borrow_mut() {
@@ -570,6 +686,11 @@ mod win {
             let active = self.needs_timer();
             self.zorder_hook
                 .set_active(active, self.host_hwnd, WM_APP_DESKBOX_ZORDER_SYNC);
+            self.desktop_dblclk_hook.set_active(
+                self.config.enabled,
+                self.host_hwnd,
+                WM_APP_DESKBOX_DESKTOP_DBLCLK,
+            );
         }
 
         fn spawn_all_configured_boxes(&mut self) {
@@ -726,7 +847,36 @@ mod win {
 
 #[cfg(test)]
 mod tests {
-    use super::{decide_deskbox_zorder, DeskBoxZOrderAction, DesktopZOrderSnapshot};
+    use super::{
+        decide_deskbox_zorder, DeskBoxZOrderAction, DesktopDoubleClickDetector,
+        DesktopZOrderSnapshot,
+    };
+
+    #[test]
+    fn desktop_double_click_detector_validates_timing_distance_wrap_and_triple_click() {
+        let mut det = DesktopDoubleClickDetector::default();
+        assert!(!det.record_click(200, 300, 1000, 500, 4, 4));
+        // Within timing and spatial threshold -> triggers and resets.
+        assert!(det.record_click(202, 298, 1300, 500, 4, 4));
+        // Rapid 3rd click does NOT immediately trigger a second toggle.
+        assert!(!det.record_click(202, 298, 1450, 500, 4, 4));
+        // 4th click completes a fresh pair.
+        assert!(det.record_click(201, 299, 1700, 500, 4, 4));
+
+        // Too far spatially -> starts a new pair instead of triggering.
+        assert!(!det.record_click(-500, -200, 2000, 500, 4, 4));
+        assert!(!det.record_click(-480, -200, 2100, 500, 4, 4));
+        assert!(det.record_click(-482, -198, 2250, 500, 4, 4));
+
+        // Too slow -> does not trigger.
+        assert!(!det.record_click(10, 10, 3000, 500, 4, 4));
+        assert!(!det.record_click(10, 10, 3600, 500, 4, 4));
+
+        // Handles 32-bit GetTickCount wrap-around cleanly.
+        let mut wrap = DesktopDoubleClickDetector::default();
+        assert!(!wrap.record_click(50, 50, u32::MAX - 100, 500, 4, 4));
+        assert!(wrap.record_click(51, 51, 150, 500, 4, 4));
+    }
 
     #[test]
     fn keeps_normal_desktop_order_while_apps_cover_desktop() {

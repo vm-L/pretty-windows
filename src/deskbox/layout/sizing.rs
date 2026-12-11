@@ -1,11 +1,11 @@
 //! Scroll metrics, auto-fit sizing, visible cell generation, and multi-monitor work-area clamping.
 
 use super::{
-    cols_for_width, measure_content_height, BoxItemCell, ViewMetrics, BOX_HEADER_H_DIP,
-    BOX_MIN_HEIGHT_DIP, BOX_MIN_WIDTH_DIP, HEADER_ACTION_BTN_COUNT, HEADER_BTN_GAP_DIP,
-    HEADER_BTN_SIZE_DIP,
+    cols_for_width, measure_content_height, BoxItemCell, NoteDensityMetrics, TodoRowCell,
+    ViewMetrics, BOX_HEADER_H_DIP, BOX_MIN_HEIGHT_DIP, BOX_MIN_WIDTH_DIP, HEADER_BTN_GAP_DIP,
+    HEADER_BTN_SIZE_DIP, NOTE_HEADER_ACTION_BTN_COUNT,
 };
-use crate::deskbox::config::BoxViewMode;
+use crate::deskbox::config::{BoxViewMode, NoteDensity};
 use crate::ui::{RectF, SHADOW_PAD_DIP};
 
 /// Computes `max_scroll` (physical px) without allocating `visible_cells`, for hot scroll ticks.
@@ -65,20 +65,243 @@ pub fn estimate_title_width_dip(title: &str) -> f32 {
     w
 }
 
-/// Computes the minimum card width (DIP) needed to show the full title plus all right-side header
-/// action buttons (and the left Back button when `can_go_back` is true) without truncation.
+/// Computes the minimum card width (DIP) needed to show the full title plus `btn_count` right-side
+/// header action buttons (and the left Back button when `can_go_back` is true) without truncation.
 #[cfg_attr(not(windows), allow(dead_code))]
-pub fn header_min_width_for_title_dip(title_w_dip: f32, can_go_back: bool) -> f32 {
+pub fn header_min_width_for_title_and_buttons_dip(
+    title_w_dip: f32,
+    can_go_back: bool,
+    btn_count: usize,
+) -> f32 {
     let left_pad = if can_go_back {
         6.0 + HEADER_BTN_SIZE_DIP + 6.0
     } else {
         10.0
     };
-    let buttons_w = (HEADER_ACTION_BTN_COUNT as f32) * HEADER_BTN_SIZE_DIP
-        + ((HEADER_ACTION_BTN_COUNT.saturating_sub(1)) as f32) * HEADER_BTN_GAP_DIP;
+    let buttons_w = (btn_count as f32) * HEADER_BTN_SIZE_DIP
+        + ((btn_count.saturating_sub(1)) as f32) * HEADER_BTN_GAP_DIP;
     let gap_title_to_btns = 8.0;
     let right_pad = 6.0;
     (left_pad + title_w_dip.max(0.0) + gap_title_to_btns + buttons_w + right_pad).ceil()
+}
+
+/// Computes the minimum card width (DIP) needed to show the full title plus all right-side header
+/// action buttons (and the left Back button when `can_go_back` is true) without truncation.
+#[cfg(test)]
+pub fn header_min_width_for_title_dip(title_w_dip: f32, can_go_back: bool) -> f32 {
+    header_min_width_for_title_and_buttons_dip(
+        title_w_dip,
+        can_go_back,
+        super::HEADER_ACTION_BTN_COUNT,
+    )
+}
+
+/// Computes the available text column width (physical px) for todo items inside a TodoNote card.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn todo_text_column_width_px(
+    card_w_px: f32,
+    reserve_scrollbar: bool,
+    density: NoteDensity,
+    s: f32,
+) -> f32 {
+    let nm = NoteDensityMetrics::for_density(density, s);
+    let (left_c, right_c) = nm.text_horizontal_chrome();
+    let sb = if reserve_scrollbar { 9.0 * s } else { 0.0 };
+    (card_w_px - 10.0 * s - sb - left_c - right_c).max(40.0 * s)
+}
+
+/// Cross-platform fallback estimator for a wrapped todo row height (physical px).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn estimate_todo_row_height_px(
+    text: &str,
+    text_col_w_px: f32,
+    density: NoteDensity,
+    s: f32,
+) -> f32 {
+    let nm = NoteDensityMetrics::for_density(density, s);
+    let min_h = nm.min_row_height();
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return min_h;
+    }
+    let avg_w_dip = estimate_title_width_dip(trimmed) * (nm.font_px / (12.5 * s));
+    let text_px = avg_w_dip * s;
+    let lines = (text_px / text_col_w_px.max(24.0 * s)).ceil().max(1.0);
+    (lines * nm.line_h + nm.row_pad_y * 2.0).max(min_h)
+}
+
+/// Computes total vertical content height (physical px) for a TodoNote item list.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(super) fn measure_todo_content_height(
+    item_count: usize,
+    row_heights_px: Option<&[f32]>,
+    nm: &NoteDensityMetrics,
+) -> f32 {
+    if item_count == 0 {
+        return 0.0;
+    }
+    let min_h = nm.min_row_height();
+    let mut total = 0.0f32;
+    for i in 0..item_count {
+        let h = row_heights_px
+            .and_then(|hs| hs.get(i).copied())
+            .unwrap_or(min_h)
+            .max(min_h);
+        total += h;
+        if i + 1 < item_count {
+            total += nm.row_gap;
+        }
+    }
+    total
+}
+
+/// Computes `max_scroll` (physical px) for a TodoNote card given measured row heights.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn compute_todo_max_scroll_px(
+    height_dip: f32,
+    dpi: u32,
+    item_count: usize,
+    row_heights_px: Option<&[f32]>,
+    density: NoteDensity,
+    auto_hide_header: bool,
+    collapsed: bool,
+) -> f32 {
+    if collapsed || item_count == 0 {
+        return 0.0;
+    }
+    let s = (dpi.max(96) as f32) / 96.0;
+    let nm = NoteDensityMetrics::for_density(density, s);
+    let card_h = (height_dip.max(BOX_MIN_HEIGHT_DIP) * s).round();
+    let content_top = if auto_hide_header {
+        6.0 * s
+    } else {
+        BOX_HEADER_H_DIP * s + 4.0 * s
+    };
+    let full_add_reserve = nm.add_bar_h + 6.0 * s + 5.0 * s;
+    let full_view_h = (card_h - full_add_reserve - content_top).max(1.0);
+    let total_h = measure_todo_content_height(item_count, row_heights_px, &nm);
+    (total_h - full_view_h).max(0.0)
+}
+
+/// Computes tight auto-fit `(w_dip, h_dip)` for a `BoxKind::TodoNote` card.
+#[allow(clippy::too_many_arguments)]
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn compute_todo_auto_fit_size_dip(
+    row_heights_dip: &[f32],
+    density: NoteDensity,
+    auto_hide_header: bool,
+    current_w_dip: f32,
+    title_w_dip: f32,
+    work_w_dip: f32,
+    work_h_dip: f32,
+) -> (f32, f32) {
+    let max_w = work_w_dip.max(BOX_MIN_WIDTH_DIP);
+    let max_h = work_h_dip.max(BOX_MIN_HEIGHT_DIP);
+    let min_hdr_w = header_min_width_for_title_and_buttons_dip(
+        title_w_dip,
+        false,
+        NOTE_HEADER_ACTION_BTN_COUNT,
+    );
+    let fit_w = current_w_dip
+        .max(min_hdr_w)
+        .max(220.0)
+        .ceil()
+        .clamp(BOX_MIN_WIDTH_DIP, max_w);
+    let nm = NoteDensityMetrics::for_density(density, 1.0);
+    let top_chrome = if auto_hide_header {
+        6.0
+    } else {
+        BOX_HEADER_H_DIP + 4.0
+    };
+    let bottom_chrome = nm.add_bar_h + 6.0 + 5.0;
+    let content_h = if row_heights_dip.is_empty() {
+        nm.min_row_height() + 18.0
+    } else {
+        measure_todo_content_height(row_heights_dip.len(), Some(row_heights_dip), &nm)
+    };
+    let fit_h = (top_chrome + content_h + bottom_chrome + 2.0)
+        .ceil()
+        .clamp(BOX_MIN_HEIGHT_DIP, max_h);
+    (fit_w, fit_h)
+}
+
+pub(super) fn compute_visible_todo_rows(
+    item_count: usize,
+    row_heights_px: Option<&[f32]>,
+    min_row_h: f32,
+    content_rect: RectF,
+    area_w: f32,
+    scroll_y: f32,
+    nm: &NoteDensityMetrics,
+) -> Vec<TodoRowCell> {
+    if item_count == 0 {
+        return Vec::new();
+    }
+    let s = nm.scale;
+    let max_vis_y = scroll_y + content_rect.height();
+    let (left_chrome, right_chrome) = nm.text_horizontal_chrome();
+    let mut rows = Vec::new();
+    let mut y_acc = 0.0f32;
+
+    for idx in 0..item_count {
+        let row_h = row_heights_px
+            .and_then(|hs| hs.get(idx).copied())
+            .unwrap_or(min_row_h)
+            .max(min_row_h);
+        if y_acc > max_vis_y {
+            break;
+        }
+        let top = content_rect.top + y_acc - scroll_y;
+        let bot = top + row_h;
+        y_acc += row_h + nm.row_gap;
+        if bot < content_rect.top {
+            continue;
+        }
+
+        let rect = RectF::new(content_rect.left, top, content_rect.left + area_w, bot);
+        // Align checkbox & hover icons neatly to the first text line center so multi-line rows look anchored.
+        let first_line_cy = (rect.top + nm.row_pad_y + nm.line_h * 0.5)
+            .min((rect.top + rect.bottom) * 0.5);
+
+        let cb_hit_half = (nm.checkbox_sz * 0.5 + 4.0 * s).min(row_h * 0.5);
+        let cb_cx = rect.left + 8.0 * s + nm.checkbox_sz * 0.5;
+        let checkbox_rect = RectF::new(
+            (cb_cx - cb_hit_half).max(rect.left),
+            (first_line_cy - cb_hit_half).max(rect.top),
+            cb_cx + cb_hit_half,
+            (first_line_cy + cb_hit_half).min(rect.bottom),
+        );
+
+        let btn_sz = nm.action_btn_sz;
+        let del_right = rect.right - 5.0 * s;
+        let del_left = (del_right - btn_sz).max(rect.left + left_chrome);
+        let edit_right = (del_left - 3.0 * s).max(rect.left + left_chrome);
+        let edit_left = (edit_right - btn_sz).max(rect.left + left_chrome);
+        let btn_top = (first_line_cy - btn_sz * 0.5).max(rect.top + 1.0 * s);
+        let btn_bot = (btn_top + btn_sz).min(rect.bottom - 1.0 * s);
+
+        let delete_btn_rect = RectF::new(del_left, btn_top, del_right, btn_bot);
+        let edit_btn_rect = RectF::new(edit_left, btn_top, edit_right, btn_bot);
+
+        let text_left = rect.left + left_chrome;
+        let text_right = (rect.right - right_chrome).max(text_left + 12.0 * s);
+        let text_rect = RectF::new(
+            text_left,
+            rect.top + nm.row_pad_y,
+            text_right,
+            (rect.bottom - nm.row_pad_y).max(rect.top + nm.row_pad_y + nm.line_h),
+        );
+
+        rows.push(TodoRowCell {
+            index: idx,
+            rect,
+            checkbox_rect,
+            text_rect,
+            edit_btn_rect,
+            delete_btn_rect,
+        });
+    }
+    rows
 }
 
 /// Computes the minimum card width (DIP) required for a `CompactList` row to display `max_label_w_dip`

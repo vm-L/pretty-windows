@@ -11,7 +11,8 @@ use crate::ui::RectF;
 use windows::Win32::Foundation::{BOOL, LPARAM, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{D2D1_COLOR_F, D2D_POINT_2F, D2D_RECT_F};
 use windows::Win32::Graphics::Direct2D::{
-    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE, D2D1_ROUNDED_RECT,
+    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE,
+    D2D1_ROUNDED_RECT, ID2D1RenderTarget,
 };
 use windows::Win32::Graphics::DirectWrite::{IDWriteTextFormat, DWRITE_HIT_TEST_METRICS};
 use windows::Win32::UI::Controls::EM_GETSEL;
@@ -519,5 +520,269 @@ impl BoxInner {
         }
 
         self.rt.PopAxisAlignedClip();
+    }
+
+    /// Renders a multi-line wrapped Liquid Glass inline editor pill directly over a todo row's
+    /// text column, synchronized with the hidden native Win32 EDIT proxy for Chinese IME & selection.
+    pub(super) unsafe fn draw_todo_inline_edit_pill(
+        &self,
+        rt: &ID2D1RenderTarget,
+        row_text_rect: RectF,
+        note_fmt: &IDWriteTextFormat,
+        accent: Rgb,
+        s: f32,
+        suppress_caret: bool,
+    ) {
+        let eh = self.inline_edit_hwnd;
+        let len = GetWindowTextLengthW(eh).max(0) as usize;
+        let mut wide = vec![0u16; len + 1];
+        let copied = if len > 0 {
+            GetWindowTextW(eh, &mut wide).max(0) as usize
+        } else {
+            0
+        };
+        let text_utf16 = &wide[..copied];
+
+        let mut sel_start: u32 = 0;
+        let mut sel_end: u32 = 0;
+        let _ = SendMessageW(
+            eh,
+            EM_GETSEL,
+            WPARAM(&mut sel_start as *mut u32 as usize),
+            LPARAM(&mut sel_end as *mut u32 as isize),
+        );
+        let text_len = text_utf16.len() as u32;
+        let sel_a = sel_start.min(text_len);
+        let sel_b = sel_end.min(text_len);
+        let (sel_lo, sel_hi) = if sel_a <= sel_b {
+            (sel_a, sel_b)
+        } else {
+            (sel_b, sel_a)
+        };
+
+        let pad_x = 5.0 * s;
+        let pad_y = 3.0 * s;
+        let pill_rect = RectF::new(
+            row_text_rect.left - pad_x,
+            row_text_rect.top - pad_y,
+            row_text_rect.right + pad_x,
+            row_text_rect.bottom + pad_y,
+        );
+        let radius = 6.0 * s;
+
+        let halo_col = d2d_color_rgb(accent, if self.light_glass { 0.16 } else { 0.20 });
+        let halo_rr = D2D1_ROUNDED_RECT {
+            rect: D2D_RECT_F {
+                left: pill_rect.left - 1.0 * s,
+                top: pill_rect.top - 1.0 * s,
+                right: pill_rect.right + 1.0 * s,
+                bottom: pill_rect.bottom + 1.0 * s,
+            },
+            radiusX: radius + 1.0 * s,
+            radiusY: radius + 1.0 * s,
+        };
+        if let Ok(hb) = rt.CreateSolidColorBrush(&halo_col, None) {
+            rt.DrawRoundedRectangle(&halo_rr, &hb, 1.8 * s, None);
+        }
+
+        let pill_rr = D2D1_ROUNDED_RECT {
+            rect: d2d_rect(pill_rect),
+            radiusX: radius,
+            radiusY: radius,
+        };
+        if self.light_glass {
+            let fill = D2D1_COLOR_F {
+                r: 1.0,
+                g: 1.0,
+                b: 1.0,
+                a: 0.62,
+            };
+            if let Ok(b) = rt.CreateSolidColorBrush(&fill, None) {
+                rt.FillRoundedRectangle(&pill_rr, &b);
+            }
+        } else {
+            let scrim = D2D1_COLOR_F {
+                r: 0.06,
+                g: 0.08,
+                b: 0.12,
+                a: 0.34,
+            };
+            if let Ok(b) = rt.CreateSolidColorBrush(&scrim, None) {
+                rt.FillRoundedRectangle(&pill_rr, &b);
+            }
+            let frosted = D2D1_COLOR_F {
+                r: 1.0,
+                g: 1.0,
+                b: 1.0,
+                a: 0.08,
+            };
+            if let Ok(fb) = rt.CreateSolidColorBrush(&frosted, None) {
+                rt.FillRoundedRectangle(&pill_rr, &fb);
+            }
+        }
+
+        let rim_col = d2d_color_rgb(accent, if self.light_glass { 0.78 } else { 0.86 });
+        if let Ok(rb) = rt.CreateSolidColorBrush(&rim_col, None) {
+            rt.DrawRoundedRectangle(&pill_rr, &rb, 1.2 * s, None);
+        }
+
+        let avail_w = row_text_rect.width().max(8.0);
+        let avail_h = row_text_rect.height().max(14.0 * s);
+        rt.PushAxisAlignedClip(&d2d_rect(row_text_rect), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+
+        if text_utf16.is_empty() {
+            let mut ph_col = muted_text_color(self.light_glass);
+            ph_col.a *= 0.78;
+            let ph_wide: Vec<u16> = "输入待办内容...".encode_utf16().collect();
+            if let Ok(ph_layout) = self
+                .dwrite_factory
+                .CreateTextLayout(&ph_wide, note_fmt, avail_w, avail_h + 4.0 * s)
+            {
+                if let Ok(ph_brush) = rt.CreateSolidColorBrush(&ph_col, None) {
+                    rt.DrawTextLayout(
+                        D2D_POINT_2F {
+                            x: row_text_rect.left,
+                            y: row_text_rect.top,
+                        },
+                        &ph_layout,
+                        &ph_brush,
+                        D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                    );
+                }
+            }
+            if !suppress_caret && self.inline_edit_caret_visible {
+                let caret_col = d2d_color_rgb(accent, 0.96);
+                if let Ok(cb) = rt.CreateSolidColorBrush(&caret_col, None) {
+                    let cx = row_text_rect.left + 0.8 * s;
+                    let caret_rr = D2D1_ROUNDED_RECT {
+                        rect: D2D_RECT_F {
+                            left: cx - 0.75 * s,
+                            top: row_text_rect.top + 1.5 * s,
+                            right: cx + 0.75 * s,
+                            bottom: (row_text_rect.top + 15.5 * s).min(row_text_rect.bottom),
+                        },
+                        radiusX: 0.75 * s,
+                        radiusY: 0.75 * s,
+                    };
+                    rt.FillRoundedRectangle(&caret_rr, &cb);
+                }
+            }
+            rt.PopAxisAlignedClip();
+            return;
+        }
+
+        if let Ok(text_layout) = self.dwrite_factory.CreateTextLayout(
+            text_utf16,
+            note_fmt,
+            avail_w,
+            avail_h + 4.0 * s,
+        ) {
+            if sel_hi > sel_lo {
+                let mut stack_buf = [DWRITE_HIT_TEST_METRICS::default(); 8];
+                let mut actual_count = 0u32;
+                let range_len = sel_hi - sel_lo;
+                let _ = text_layout.HitTestTextRange(
+                    sel_lo,
+                    range_len,
+                    0.0,
+                    0.0,
+                    Some(&mut stack_buf),
+                    &mut actual_count,
+                );
+                let sel_col = d2d_color_rgb(accent, if self.light_glass { 0.28 } else { 0.36 });
+                if let Ok(sel_brush) = rt.CreateSolidColorBrush(&sel_col, None) {
+                    let count = actual_count as usize;
+                    if count <= stack_buf.len() {
+                        for m in &stack_buf[..count] {
+                            let sr = D2D1_ROUNDED_RECT {
+                                rect: D2D_RECT_F {
+                                    left: row_text_rect.left + m.left - 0.5 * s,
+                                    top: row_text_rect.top + m.top + 0.5 * s,
+                                    right: row_text_rect.left + m.left + m.width + 0.5 * s,
+                                    bottom: row_text_rect.top + m.top + m.height - 0.5 * s,
+                                },
+                                radiusX: 3.0 * s,
+                                radiusY: 3.0 * s,
+                            };
+                            rt.FillRoundedRectangle(&sr, &sel_brush);
+                        }
+                    } else {
+                        let mut heap_buf = vec![DWRITE_HIT_TEST_METRICS::default(); count];
+                        let mut actual2 = 0u32;
+                        if text_layout
+                            .HitTestTextRange(
+                                sel_lo,
+                                range_len,
+                                0.0,
+                                0.0,
+                                Some(&mut heap_buf),
+                                &mut actual2,
+                            )
+                            .is_ok()
+                        {
+                            for m in &heap_buf[..(actual2 as usize).min(heap_buf.len())] {
+                                let sr = D2D1_ROUNDED_RECT {
+                                    rect: D2D_RECT_F {
+                                        left: row_text_rect.left + m.left - 0.5 * s,
+                                        top: row_text_rect.top + m.top + 0.5 * s,
+                                        right: row_text_rect.left + m.left + m.width + 0.5 * s,
+                                        bottom: row_text_rect.top + m.top + m.height - 0.5 * s,
+                                    },
+                                    radiusX: 3.0 * s,
+                                    radiusY: 3.0 * s,
+                                };
+                                rt.FillRoundedRectangle(&sr, &sel_brush);
+                            }
+                        }
+                    }
+                }
+            }
+
+            let fg = primary_text_color(self.light_glass);
+            if let Ok(fg_brush) = rt.CreateSolidColorBrush(&fg, None) {
+                rt.DrawTextLayout(
+                    D2D_POINT_2F {
+                        x: row_text_rect.left,
+                        y: row_text_rect.top,
+                    },
+                    &text_layout,
+                    &fg_brush,
+                    D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                );
+            }
+
+            if !suppress_caret && sel_hi == sel_lo && self.inline_edit_caret_visible {
+                let mut px = 0.0f32;
+                let mut py = 0.0f32;
+                let mut metrics = DWRITE_HIT_TEST_METRICS::default();
+                let _ = text_layout.HitTestTextPosition(
+                    sel_hi.min(text_len),
+                    BOOL(0),
+                    &mut px,
+                    &mut py,
+                    &mut metrics,
+                );
+                let caret_col = d2d_color_rgb(accent, 0.96);
+                if let Ok(cb) = rt.CreateSolidColorBrush(&caret_col, None) {
+                    let cx = (row_text_rect.left + px)
+                        .clamp(row_text_rect.left + 0.75 * s, row_text_rect.right - 0.75 * s);
+                    let caret_h = metrics.height.max(13.0 * s);
+                    let caret_rr = D2D1_ROUNDED_RECT {
+                        rect: D2D_RECT_F {
+                            left: cx - 0.75 * s,
+                            top: row_text_rect.top + py + 1.0 * s,
+                            right: cx + 0.75 * s,
+                            bottom: (row_text_rect.top + py + caret_h - 1.0 * s)
+                                .min(row_text_rect.bottom),
+                        },
+                        radiusX: 0.75 * s,
+                        radiusY: 0.75 * s,
+                    };
+                    rt.FillRoundedRectangle(&caret_rr, &cb);
+                }
+            }
+        }
+
+        rt.PopAxisAlignedClip();
     }
 }

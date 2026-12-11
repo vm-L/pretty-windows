@@ -1,7 +1,10 @@
 //! Left/right mouse button down, up, double-click, and native Shell context menu invocation.
 
 use super::inline_edit::{finish_inline_edit, start_inline_edit};
-use super::super::{BoxInner, BoxMenuContext, BoxMenuKind, DragAction, HoverTarget, InlineEditMode};
+use super::super::{
+    BoxInner, BoxMenuContext, BoxMenuKind, DragAction, HoverTarget, InlineEditMode,
+    TodoDisplaySlot,
+};
 use super::{client_rect_to_screen, schedule_hover_collapse_check};
 use crate::deskbox::config::BoxKind;
 use crate::deskbox::desktop::{monitor_info_for_window, open_item_in_shell};
@@ -64,7 +67,7 @@ pub(super) unsafe fn handle_lbutton_down(
 
     let mut open_menu_info: Option<(RECT, bool, BoxMenuKind, BoxMenuContext)> = None;
     let mut dismiss_open_menu = false;
-    let mut want_search = false;
+    let mut want_inline_edit: Option<InlineEditMode> = None;
     let mut commit_edit_first = false;
     if let Ok(st) = rc.try_borrow() {
         if !st.inline_edit_hwnd.is_invalid() {
@@ -103,10 +106,7 @@ pub(super) unsafe fn handle_lbutton_down(
 
         if !matches!(
             zone,
-            BoxHitZone::NewButton
-                | BoxHitZone::SortButton
-                | BoxHitZone::ViewButton
-                | BoxHitZone::DeleteButton
+            BoxHitZone::SortButton | BoxHitZone::ViewButton | BoxHitZone::DeleteButton
         ) && st.open_menu_kind_for_self().is_some()
         {
             dismiss_open_menu = true;
@@ -156,14 +156,6 @@ pub(super) unsafe fn handle_lbutton_down(
             BoxHitZone::SearchClearButton => {
                 st.clear_search();
             }
-            BoxHitZone::NewButton => {
-                open_menu_info = Some((
-                    client_rect_to_screen(hwnd, layout.new_btn_rect),
-                    st.light_glass,
-                    BoxMenuKind::NewBox,
-                    st.menu_context(),
-                ));
-            }
             BoxHitZone::SortButton => {
                 open_menu_info = Some((
                     client_rect_to_screen(hwnd, layout.sort_btn_rect),
@@ -207,7 +199,7 @@ pub(super) unsafe fn handle_lbutton_down(
             }
             BoxHitZone::HeaderDrag => {
                 if st.search_active {
-                    want_search = true;
+                    want_inline_edit = Some(InlineEditMode::Search);
                 } else if !st.spec.locked {
                     st.settle_collapse_animation_now();
                     st.drag = Some(DragAction::MoveBox {
@@ -263,17 +255,66 @@ pub(super) unsafe fn handle_lbutton_down(
                 let _ = SetCapture(hwnd);
                 let _ = st.render();
             }
-            BoxHitZone::ContentBlank => {
-                if !ctrl {
-                    st.selected.clear();
-                    st.selection_anchor = None;
+            BoxHitZone::TodoCheckbox(vis_idx) => {
+                st.toggle_todo_at_visible(vis_idx);
+            }
+            BoxHitZone::TodoEdit(vis_idx) => {
+                if let Some(TodoDisplaySlot::Existing(todo_idx)) =
+                    st.visible_todo_slots.get(vis_idx).copied()
+                {
+                    want_inline_edit = Some(InlineEditMode::TodoEdit(todo_idx));
                 }
-                st.drag = Some(DragAction::Marquee {
-                    anchor_client: POINT { x: cx, y: cy },
-                    current_client: POINT { x: cx, y: cy },
-                });
-                let _ = SetCapture(hwnd);
-                let _ = st.render();
+            }
+            BoxHitZone::TodoDelete(vis_idx) => {
+                if st.remove_todo_at_visible(vis_idx) {
+                    let new_layout = st.current_layout();
+                    let next_hover = match new_layout.hit_test(cx as f32, cy as f32) {
+                        BoxHitZone::TodoCheckbox(i) => Some(HoverTarget::TodoCheckbox(i)),
+                        BoxHitZone::TodoEdit(i) => Some(HoverTarget::TodoEdit(i)),
+                        BoxHitZone::TodoDelete(i) => Some(HoverTarget::TodoDelete(i)),
+                        BoxHitZone::TodoRow(i) => Some(HoverTarget::TodoRow(i)),
+                        BoxHitZone::TodoAddButton => Some(HoverTarget::TodoAddButton),
+                        _ => None,
+                    };
+                    if next_hover != st.hover {
+                        st.hover = next_hover;
+                        let _ = st.render();
+                    }
+                }
+            }
+            BoxHitZone::TodoAddButton => {
+                want_inline_edit = Some(InlineEditMode::TodoNew);
+            }
+            BoxHitZone::TodoRow(vis_idx) => {
+                // Clicking/double-clicking text never triggers editing; uncompleted rows allow drag-reorder.
+                if !st.search_active && st.spec.uncompleted_todo_count() > 1 {
+                    if let Some(TodoDisplaySlot::Existing(todo_idx)) =
+                        st.visible_todo_slots.get(vis_idx).copied()
+                    {
+                        if st.spec.todos.get(todo_idx).is_some_and(|t| !t.done) {
+                            st.drag = Some(DragAction::PendingTodoDrag {
+                                vis_idx,
+                                todo_idx,
+                                start_client: POINT { x: cx, y: cy },
+                            });
+                            let _ = SetCapture(hwnd);
+                        }
+                    }
+                }
+            }
+            BoxHitZone::ContentBlank => {
+                if !st.is_todo_note() {
+                    if !ctrl {
+                        st.selected.clear();
+                        st.selection_anchor = None;
+                    }
+                    st.drag = Some(DragAction::Marquee {
+                        anchor_client: POINT { x: cx, y: cy },
+                        current_client: POINT { x: cx, y: cy },
+                    });
+                    let _ = SetCapture(hwnd);
+                    let _ = st.render();
+                }
             }
             BoxHitZone::None => {}
         }
@@ -305,8 +346,8 @@ pub(super) unsafe fn handle_lbutton_down(
         if let Ok(mut st) = rc.try_borrow_mut() {
             let _ = st.render();
         }
-    } else if want_search {
-        start_inline_edit(rc, InlineEditMode::Search, None);
+    } else if let Some(edit_mode) = want_inline_edit {
+        start_inline_edit(rc, edit_mode, None);
     }
     LRESULT(0)
 }
@@ -372,6 +413,17 @@ pub(super) unsafe fn handle_lbutton_up(
                         let _ = st.render();
                     }
                 }
+                DragAction::ReorderTodo {
+                    from_vis_idx,
+                    from_todo_idx,
+                    target_vis_idx,
+                } => {
+                    if target_vis_idx != from_vis_idx {
+                        st.reorder_todo_in_place(from_todo_idx, target_vis_idx);
+                    }
+                    let _ = st.render();
+                }
+                DragAction::PendingTodoDrag { .. } => {}
                 DragAction::PendingRemoveClick { item_idx } => {
                     let cx = ((lparam.0 & 0xFFFF) as i16) as f32;
                     let cy = (((lparam.0 >> 16) & 0xFFFF) as i16) as f32;
@@ -385,7 +437,6 @@ pub(super) unsafe fn handle_lbutton_up(
                             BoxHitZone::SearchClearButton => {
                                 Some(HoverTarget::SearchClearButton)
                             }
-                            BoxHitZone::NewButton => Some(HoverTarget::NewButton),
                             BoxHitZone::SortButton => Some(HoverTarget::SortButton),
                             BoxHitZone::ViewButton => Some(HoverTarget::ViewButton),
                             BoxHitZone::LockButton => Some(HoverTarget::LockButton),
@@ -608,12 +659,16 @@ pub(super) unsafe fn handle_rbutton_up(
             BoxHitZone::HeaderDrag
             | BoxHitZone::BackButton
             | BoxHitZone::SearchClearButton
-            | BoxHitZone::NewButton
             | BoxHitZone::SortButton
             | BoxHitZone::ViewButton
             | BoxHitZone::LockButton
             | BoxHitZone::CollapseButton
             | BoxHitZone::DeleteButton
+            | BoxHitZone::TodoRow(_)
+            | BoxHitZone::TodoCheckbox(_)
+            | BoxHitZone::TodoEdit(_)
+            | BoxHitZone::TodoDelete(_)
+            | BoxHitZone::TodoAddButton
             | BoxHitZone::ContentBlank => RClick::BoxMenu {
                 screen_pt,
                 light_glass: st.light_glass,

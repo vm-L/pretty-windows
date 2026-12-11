@@ -18,7 +18,8 @@ mod win {
     use crate::color::Rgb;
     use crate::deskbox::{
         pick_folder_for_new_portal, DeskBoxController, DeskBoxTrayAction,
-        HOST_CMD_NEW_FOLDER_PORTAL, WM_APP_DESKBOX_HOST_CMD, WM_APP_DESKBOX_ZORDER_SYNC,
+        HOST_CMD_NEW_FOLDER_PORTAL, WM_APP_DESKBOX_DESKTOP_DBLCLK, WM_APP_DESKBOX_HOST_CMD,
+        WM_APP_DESKBOX_ZORDER_SYNC,
     };
     use crate::file_searcher::{
         FileSearcherController, FileSearcherTrayAction, WM_APP_FS_CONFIRM_ELEVATE,
@@ -662,9 +663,17 @@ mod win {
             WM_APP_TRAY_DESKBOX_ACTION => {
                 if let Some(action) = DeskBoxTrayAction::from_u8(wparam.0 as u8) {
                     if let Ok(mut state) = rc.try_borrow_mut() {
-                        state.deskbox.handle_tray_action(action);
+                        let need_picker = state.deskbox.handle_tray_action(action);
                         state.sync_taskbar_timer();
                         state.sync_menu_state();
+                        if need_picker {
+                            let _ = PostMessageW(
+                                hwnd,
+                                WM_APP_DESKBOX_HOST_CMD,
+                                WPARAM(HOST_CMD_NEW_FOLDER_PORTAL),
+                                LPARAM(0),
+                            );
+                        }
                     } else {
                         let _ = PostMessageW(hwnd, msg, wparam, lparam);
                     }
@@ -796,6 +805,18 @@ mod win {
                 if let Ok(mut state) = rc.try_borrow_mut() {
                     state.deskbox.sync_zorder_now();
                     state.sync_taskbar_timer();
+                } else {
+                    let _ = PostMessageW(hwnd, msg, wparam, lparam);
+                }
+                LRESULT(0)
+            }
+            WM_APP_DESKBOX_DESKTOP_DBLCLK => {
+                if let Ok(mut state) = rc.try_borrow_mut() {
+                    let x = wparam.0 as isize as i32;
+                    let y = lparam.0 as isize as i32;
+                    if state.deskbox.handle_desktop_double_click(x, y) {
+                        state.sync_menu_state();
+                    }
                 } else {
                     let _ = PostMessageW(hwnd, msg, wparam, lparam);
                 }

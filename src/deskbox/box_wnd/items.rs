@@ -1,11 +1,11 @@
 //! Collection & FolderPortal item listing, search filtering, sorting, async scanning, and file watcher.
 
 use super::{
-    BoxDisplayItem, BoxInner, DirScanPayload, DragAction, InlineEditMode, FILE_ATTR_HIDDEN,
-    FILE_ATTR_SYSTEM, WM_APP_DESKBOX_DIR_CHANGED, WM_APP_DESKBOX_DIR_LOADED,
+    BoxDisplayItem, BoxInner, DirScanPayload, DragAction, InlineEditMode, TodoDisplaySlot,
+    FILE_ATTR_HIDDEN, FILE_ATTR_SYSTEM, WM_APP_DESKBOX_DIR_CHANGED, WM_APP_DESKBOX_DIR_LOADED,
 };
 use crate::deskbox::config::{
-    compare_item_for_sort, normalize_path_key, BoxKind, BoxSortMode, DeskBoxSpec,
+    compare_item_for_sort, normalize_path_key, BoxKind, BoxSortMode, DeskBoxSpec, NoteDensity,
 };
 use crate::deskbox::icons::IconService;
 use crate::deskbox::watcher::FolderWatcher;
@@ -21,7 +21,169 @@ use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{IsWindow, PostMessageW};
 
 impl BoxInner {
+    pub(super) fn rebuild_visible_todos(&mut self) {
+        if !self.is_todo_note() {
+            self.visible_todo_slots.clear();
+            self.todo_row_heights_px.clear();
+            self.todo_heights_key = None;
+            return;
+        }
+        self.bump_content_rev();
+        let query = self.search_query.trim().to_lowercase();
+        let filtering = self.search_active && !query.is_empty();
+        let want_draft = self.inline_edit_mode == Some(InlineEditMode::TodoNew);
+        let mut slots = Vec::with_capacity(self.spec.todos.len() + usize::from(want_draft));
+        let mut draft_inserted = false;
+        for (idx, item) in self.spec.todos.iter().enumerate() {
+            if want_draft && !draft_inserted && item.done {
+                slots.push(TodoDisplaySlot::NewDraft);
+                draft_inserted = true;
+            }
+            if !filtering || item.text.to_lowercase().contains(&query) {
+                slots.push(TodoDisplaySlot::Existing(idx));
+            }
+        }
+        if want_draft && !draft_inserted {
+            slots.push(TodoDisplaySlot::NewDraft);
+        }
+        self.visible_todo_slots = slots;
+        self.todo_heights_key = None;
+        self.refresh_todo_row_heights();
+    }
+
+    pub(super) fn visible_slot_index_for_inline_edit(&self, mode: InlineEditMode) -> Option<usize> {
+        match mode {
+            InlineEditMode::TodoNew => self
+                .visible_todo_slots
+                .iter()
+                .position(|&s| s == TodoDisplaySlot::NewDraft),
+            InlineEditMode::TodoEdit(todo_idx) => self
+                .visible_todo_slots
+                .iter()
+                .position(|&s| s == TodoDisplaySlot::Existing(todo_idx)),
+            _ => None,
+        }
+    }
+
+    pub(super) fn ensure_todo_vis_row_visible(&mut self, vis_idx: usize) {
+        if !self.is_todo_note() || vis_idx >= self.visible_todo_slots.len() {
+            return;
+        }
+        self.refresh_todo_row_heights();
+        let s = (self.dpi.max(96) as f32) / 96.0;
+        let nm = crate::deskbox::layout::NoteDensityMetrics::for_density(self.spec.note_density, s);
+        let min_h = nm.min_row_height();
+        let mut row_top = 0.0f32;
+        for i in 0..vis_idx {
+            let h = self.todo_row_heights_px.get(i).copied().unwrap_or(min_h).max(min_h);
+            row_top += h + nm.row_gap;
+        }
+        let row_h = self
+            .todo_row_heights_px
+            .get(vis_idx)
+            .copied()
+            .unwrap_or(min_h)
+            .max(min_h);
+        let row_bot = row_top + row_h;
+        let layout = self.current_layout();
+        let view_h = layout.content_rect.height().max(1.0);
+        let mut target_scroll = self.scroll_y;
+        if row_top < target_scroll {
+            target_scroll = row_top;
+        } else if row_bot > target_scroll + view_h {
+            target_scroll = (row_bot - view_h).max(0.0);
+        }
+        self.set_scroll_target(target_scroll, false);
+    }
+
+    pub(super) fn set_note_density(&mut self, density: NoteDensity) {
+        if !self.is_todo_note() || self.spec.note_density == density {
+            return;
+        }
+        self.spec.note_density = density;
+        self.cached_note_fmt = None;
+        self.todo_heights_key = None;
+        self.bump_content_rev();
+        self.refresh_todo_row_heights();
+        let layout = self.current_layout();
+        self.set_scroll_target(layout.scroll_y, false);
+        self.persist_to_host();
+        let _ = self.render();
+    }
+
+    pub(super) fn toggle_todo_at_visible(&mut self, vis_idx: usize) -> bool {
+        let Some(TodoDisplaySlot::Existing(todo_idx)) = self.visible_todo_slots.get(vis_idx).copied()
+        else {
+            return false;
+        };
+        if self.spec.toggle_todo(todo_idx).is_some() {
+            self.rebuild_visible_todos();
+            let layout = self.current_layout();
+            self.set_scroll_target(layout.scroll_y, false);
+            self.persist_to_host();
+            let _ = self.render();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(super) fn remove_todo_at_visible(&mut self, vis_idx: usize) -> bool {
+        let Some(TodoDisplaySlot::Existing(todo_idx)) = self.visible_todo_slots.get(vis_idx).copied()
+        else {
+            return false;
+        };
+        if self.spec.remove_todo(todo_idx) {
+            self.rebuild_visible_todos();
+            let layout = self.current_layout();
+            self.set_scroll_target(layout.scroll_y, false);
+            self.persist_to_host();
+            let _ = self.render();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(super) fn clear_completed_todos(&mut self) -> bool {
+        if !self.is_todo_note() {
+            return false;
+        }
+        if self.spec.clear_completed_todos() > 0 {
+            self.rebuild_visible_todos();
+            let layout = self.current_layout();
+            self.set_scroll_target(layout.scroll_y, false);
+            self.persist_to_host();
+            let _ = self.render();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(super) fn reorder_todo_in_place(&mut self, from_todo_idx: usize, to_todo_idx: usize) -> bool {
+        if !self.is_todo_note() {
+            return false;
+        }
+        if self.spec.reorder_uncompleted_todo(from_todo_idx, to_todo_idx) {
+            self.rebuild_visible_todos();
+            self.persist_to_host();
+            true
+        } else {
+            false
+        }
+    }
+
     pub(super) fn apply_search_filter(&mut self) {
+        if self.is_todo_note() {
+            self.rebuild_visible_todos();
+            let layout = self.current_layout();
+            self.scroll_y = layout.scroll_y;
+            self.scroll_target_y = layout.scroll_y;
+            self.scroll_spring = Spring1D::still(layout.scroll_y);
+            self.scroll_animating = false;
+            return;
+        }
         self.bump_content_rev();
         let query = self.search_query.trim().to_lowercase();
         if !self.search_active || query.is_empty() {
@@ -74,6 +236,7 @@ impl BoxInner {
                     self.dir_manual_orders.get(&key).cloned().unwrap_or_default()
                 }
             }
+            BoxKind::TodoNote => Vec::new(),
         }
     }
 
@@ -92,6 +255,7 @@ impl BoxInner {
                     self.dir_manual_orders.insert(key, ordered_paths);
                 }
             }
+            BoxKind::TodoNote => {}
         }
     }
 
@@ -240,6 +404,15 @@ impl BoxInner {
         self.portal_dir_missing = false;
 
         match self.spec.kind {
+            BoxKind::TodoNote => {
+                self.selected.clear();
+                self.selection_anchor = None;
+                self.dir_scan_loading = false;
+                self.all_items.clear();
+                self.items.clear();
+                self.spec.normalize_todo_order();
+                self.rebuild_visible_todos();
+            }
             BoxKind::Collection => {
                 self.selected.clear();
                 self.selection_anchor = None;

@@ -1,6 +1,6 @@
 //! Unified Liquid Glass context menu for DeskBox headers, empty space, and `⋯` actions.
 
-use super::super::config::{BoxKind, BoxSortMode, BoxViewMode};
+use super::super::config::{BoxKind, BoxSortMode, BoxViewMode, NoteDensity};
 use super::super::desktop::monitor_info_at_point;
 use crate::color::{Rgb, NEUTRAL_BACKDROP_FALLBACK};
 use crate::system::{
@@ -60,7 +60,6 @@ pub const BOX_MENU_CLOSED_CODE: usize = 0;
 /// Subset of DeskBox context menu actions to display.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BoxMenuKind {
-    NewBox,
     Sort,
     ViewAndTools,
     Full,
@@ -72,20 +71,22 @@ pub enum BoxMenuKind {
 pub struct BoxMenuContext {
     pub kind: BoxKind,
     pub view_mode: BoxViewMode,
+    pub note_density: NoteDensity,
     pub edge_auto_hide: bool,
     pub has_missing: bool,
+    pub has_completed_todos: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BoxMenuAction {
-    NewCollection,
-    NewFolderPortal,
     SetView(BoxViewMode),
+    SetNoteDensity(NoteDensity),
     SetSort(BoxSortMode),
     AutoFitSize,
     ToggleEdgeAutoHide,
     OpenInExplorer,
     CleanMissing,
+    ClearCompletedTodos,
     ConfirmDeleteBox,
     CancelDeleteBox,
 }
@@ -93,14 +94,16 @@ pub enum BoxMenuAction {
 impl BoxMenuAction {
     pub const fn to_usize(self) -> usize {
         match self {
-            Self::NewCollection => 1,
-            Self::NewFolderPortal => 2,
             Self::SetView(BoxViewMode::LargeIcons) => 10,
             Self::SetView(BoxViewMode::MediumIcons) => 11,
             Self::SetView(BoxViewMode::SmallIcons) => 12,
             Self::SetView(BoxViewMode::CompactList) => 13,
+            Self::SetNoteDensity(NoteDensity::Compact) => 14,
+            Self::SetNoteDensity(NoteDensity::Standard) => 15,
+            Self::SetNoteDensity(NoteDensity::Relaxed) => 16,
             Self::OpenInExplorer => 20,
             Self::CleanMissing => 22,
+            Self::ClearCompletedTodos => 23,
             Self::SetSort(BoxSortMode::TypeAsc) => 30,
             Self::SetSort(BoxSortMode::NameAsc) => 31,
             Self::SetSort(BoxSortMode::NameDesc) => 32,
@@ -114,14 +117,16 @@ impl BoxMenuAction {
 
     pub const fn from_usize(v: usize) -> Option<Self> {
         match v {
-            1 => Some(Self::NewCollection),
-            2 => Some(Self::NewFolderPortal),
             10 => Some(Self::SetView(BoxViewMode::LargeIcons)),
             11 => Some(Self::SetView(BoxViewMode::MediumIcons)),
             12 => Some(Self::SetView(BoxViewMode::SmallIcons)),
             13 => Some(Self::SetView(BoxViewMode::CompactList)),
+            14 => Some(Self::SetNoteDensity(NoteDensity::Compact)),
+            15 => Some(Self::SetNoteDensity(NoteDensity::Standard)),
+            16 => Some(Self::SetNoteDensity(NoteDensity::Relaxed)),
             20 => Some(Self::OpenInExplorer),
             22 => Some(Self::CleanMissing),
+            23 => Some(Self::ClearCompletedTodos),
             30 => Some(Self::SetSort(BoxSortMode::TypeAsc)),
             31 => Some(Self::SetSort(BoxSortMode::NameAsc)),
             32 => Some(Self::SetSort(BoxSortMode::NameDesc)),
@@ -148,20 +153,6 @@ enum MenuEntry {
 
 fn build_entries(menu_kind: BoxMenuKind, ctx: BoxMenuContext) -> Vec<MenuEntry> {
     match menu_kind {
-        BoxMenuKind::NewBox => vec![
-            MenuEntry::Action {
-                action: BoxMenuAction::NewCollection,
-                label: "新建自由收纳格",
-                selected: false,
-                danger: false,
-            },
-            MenuEntry::Action {
-                action: BoxMenuAction::NewFolderPortal,
-                label: "新建关联文件夹格",
-                selected: false,
-                danger: false,
-            },
-        ],
         BoxMenuKind::Sort => BoxSortMode::ALL
             .iter()
             .map(|&sort| MenuEntry::Action {
@@ -172,15 +163,27 @@ fn build_entries(menu_kind: BoxMenuKind, ctx: BoxMenuContext) -> Vec<MenuEntry> 
             })
             .collect(),
         BoxMenuKind::ViewAndTools => {
-            let mut entries: Vec<MenuEntry> = BoxViewMode::ALL
-                .iter()
-                .map(|&mode| MenuEntry::Action {
-                    action: BoxMenuAction::SetView(mode),
-                    label: mode.label(),
-                    selected: mode == ctx.view_mode,
-                    danger: false,
-                })
-                .collect();
+            let mut entries: Vec<MenuEntry> = if ctx.kind == BoxKind::TodoNote {
+                NoteDensity::ALL
+                    .iter()
+                    .map(|&density| MenuEntry::Action {
+                        action: BoxMenuAction::SetNoteDensity(density),
+                        label: density.label(),
+                        selected: density == ctx.note_density,
+                        danger: false,
+                    })
+                    .collect()
+            } else {
+                BoxViewMode::ALL
+                    .iter()
+                    .map(|&mode| MenuEntry::Action {
+                        action: BoxMenuAction::SetView(mode),
+                        label: mode.label(),
+                        selected: mode == ctx.view_mode,
+                        danger: false,
+                    })
+                    .collect()
+            };
             entries.push(MenuEntry::Divider);
             entries.push(MenuEntry::Action {
                 action: BoxMenuAction::AutoFitSize,
@@ -194,6 +197,15 @@ fn build_entries(menu_kind: BoxMenuKind, ctx: BoxMenuContext) -> Vec<MenuEntry> 
                 selected: ctx.edge_auto_hide,
                 danger: false,
             });
+            if ctx.kind == BoxKind::TodoNote && ctx.has_completed_todos {
+                entries.push(MenuEntry::Divider);
+                entries.push(MenuEntry::Action {
+                    action: BoxMenuAction::ClearCompletedTodos,
+                    label: "清理已完成",
+                    selected: false,
+                    danger: false,
+                });
+            }
             entries
         }
         BoxMenuKind::Full => {
@@ -203,29 +215,46 @@ fn build_entries(menu_kind: BoxMenuKind, ctx: BoxMenuContext) -> Vec<MenuEntry> 
                 selected: false,
                 danger: false,
             }];
-            if ctx.kind == BoxKind::FolderPortal {
-                entries.push(MenuEntry::Divider);
-                entries.push(MenuEntry::Action {
-                    action: BoxMenuAction::OpenInExplorer,
-                    label: "打开所在文件夹",
-                    selected: false,
-                    danger: false,
-                });
-            } else if ctx.has_missing {
-                entries.push(MenuEntry::Divider);
-                entries.push(MenuEntry::Action {
-                    action: BoxMenuAction::CleanMissing,
-                    label: "清理失效项目",
-                    selected: false,
-                    danger: false,
-                });
+            match ctx.kind {
+                BoxKind::FolderPortal => {
+                    entries.push(MenuEntry::Divider);
+                    entries.push(MenuEntry::Action {
+                        action: BoxMenuAction::OpenInExplorer,
+                        label: "打开所在文件夹",
+                        selected: false,
+                        danger: false,
+                    });
+                }
+                BoxKind::Collection if ctx.has_missing => {
+                    entries.push(MenuEntry::Divider);
+                    entries.push(MenuEntry::Action {
+                        action: BoxMenuAction::CleanMissing,
+                        label: "清理失效项目",
+                        selected: false,
+                        danger: false,
+                    });
+                }
+                BoxKind::TodoNote if ctx.has_completed_todos => {
+                    entries.push(MenuEntry::Divider);
+                    entries.push(MenuEntry::Action {
+                        action: BoxMenuAction::ClearCompletedTodos,
+                        label: "清理已完成",
+                        selected: false,
+                        danger: false,
+                    });
+                }
+                _ => {}
             }
             entries
         }
         BoxMenuKind::ConfirmDelete => vec![
             MenuEntry::Action {
                 action: BoxMenuAction::ConfirmDeleteBox,
-                label: "确认删除收纳格",
+                label: if ctx.kind == BoxKind::TodoNote {
+                    "确认删除便签"
+                } else {
+                    "确认删除收纳格"
+                },
                 selected: false,
                 danger: true,
             },

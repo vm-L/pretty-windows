@@ -13,6 +13,8 @@ pub enum BoxKind {
     Collection,
     /// Mirrors a real directory on disk with live bidirectional updates and in-place subfolder drill-down.
     FolderPortal,
+    /// Lightweight desktop todo-list note card storing checklist items in `DeskBox.toml`.
+    TodoNote,
 }
 
 impl BoxKind {
@@ -20,6 +22,7 @@ impl BoxKind {
         match self {
             Self::Collection => "collection",
             Self::FolderPortal => "folder_portal",
+            Self::TodoNote => "todo_note",
         }
     }
 
@@ -27,8 +30,104 @@ impl BoxKind {
         match raw.trim().to_ascii_lowercase().as_str() {
             "collection" | "free" => Some(Self::Collection),
             "folder_portal" | "folder" | "portal" => Some(Self::FolderPortal),
+            "todo_note" | "note" | "todo" => Some(Self::TodoNote),
             _ => None,
         }
+    }
+}
+
+/// Line spacing & font size preset for `BoxKind::TodoNote`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum NoteDensity {
+    Compact,
+    #[default]
+    Standard,
+    Relaxed,
+}
+
+impl NoteDensity {
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub const ALL: [NoteDensity; 3] = [
+        NoteDensity::Compact,
+        NoteDensity::Standard,
+        NoteDensity::Relaxed,
+    ];
+
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Compact => "紧凑",
+            Self::Standard => "标准",
+            Self::Relaxed => "宽松",
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Compact => "compact",
+            Self::Standard => "standard",
+            Self::Relaxed => "relaxed",
+        }
+    }
+
+    pub fn from_str(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "compact" => Some(Self::Compact),
+            "standard" | "normal" => Some(Self::Standard),
+            "relaxed" | "comfortable" | "loose" => Some(Self::Relaxed),
+            _ => None,
+        }
+    }
+}
+
+/// A single checklist item stored inside a `BoxKind::TodoNote` card.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TodoItem {
+    pub text: String,
+    pub done: bool,
+}
+
+impl TodoItem {
+    pub fn encode_line(&self) -> String {
+        if self.done {
+            format!("[x] {}", self.text)
+        } else {
+            format!("[ ] {}", self.text)
+        }
+    }
+
+    pub fn decode_line(raw: &str) -> Option<Self> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if let Some(rest) = trimmed
+            .strip_prefix("[x]")
+            .or_else(|| trimmed.strip_prefix("[X]"))
+        {
+            let text = rest.trim();
+            if !text.is_empty() {
+                return Some(Self {
+                    text: text.to_string(),
+                    done: true,
+                });
+            }
+            return None;
+        }
+        if let Some(rest) = trimmed.strip_prefix("[ ]") {
+            let text = rest.trim();
+            if !text.is_empty() {
+                return Some(Self {
+                    text: text.to_string(),
+                    done: false,
+                });
+            }
+            return None;
+        }
+        Some(Self {
+            text: trimmed.to_string(),
+            done: false,
+        })
     }
 }
 
@@ -117,6 +216,9 @@ impl BoxSortMode {
 pub enum DeskBoxTrayAction {
     ToggleEnabled,
     ToggleHideDesktopIcons,
+    NewCollection,
+    NewFolderPortal,
+    NewTodoNote,
     AutoFitAll,
     LockAll,
     UnlockAll,
@@ -125,9 +227,12 @@ pub enum DeskBoxTrayAction {
 
 impl DeskBoxTrayAction {
     #[cfg_attr(not(windows), allow(dead_code))]
-    pub const ALL: [DeskBoxTrayAction; 9] = [
+    pub const ALL: [DeskBoxTrayAction; 12] = [
         DeskBoxTrayAction::ToggleEnabled,
         DeskBoxTrayAction::ToggleHideDesktopIcons,
+        DeskBoxTrayAction::NewCollection,
+        DeskBoxTrayAction::NewFolderPortal,
+        DeskBoxTrayAction::NewTodoNote,
         DeskBoxTrayAction::AutoFitAll,
         DeskBoxTrayAction::LockAll,
         DeskBoxTrayAction::UnlockAll,
@@ -145,6 +250,9 @@ impl DeskBoxTrayAction {
             Self::AutoFitAll => 3,
             Self::LockAll => 4,
             Self::UnlockAll => 5,
+            Self::NewCollection => 6,
+            Self::NewFolderPortal => 7,
+            Self::NewTodoNote => 8,
             Self::SetDefaultView(BoxViewMode::LargeIcons) => 10,
             Self::SetDefaultView(BoxViewMode::MediumIcons) => 11,
             Self::SetDefaultView(BoxViewMode::SmallIcons) => 12,
@@ -160,6 +268,9 @@ impl DeskBoxTrayAction {
             3 => Some(Self::AutoFitAll),
             4 => Some(Self::LockAll),
             5 => Some(Self::UnlockAll),
+            6 => Some(Self::NewCollection),
+            7 => Some(Self::NewFolderPortal),
+            8 => Some(Self::NewTodoNote),
             10 => Some(Self::SetDefaultView(BoxViewMode::LargeIcons)),
             11 => Some(Self::SetDefaultView(BoxViewMode::MediumIcons)),
             12 => Some(Self::SetDefaultView(BoxViewMode::SmallIcons)),
@@ -182,11 +293,13 @@ pub struct DeskBoxSpec {
     pub w_dip: f32,
     pub h_dip: f32,
     pub view_mode: BoxViewMode,
+    pub note_density: NoteDensity,
     pub collapsed: bool,
     pub edge_auto_hide: bool,
     pub auto_hide_header: bool,
     pub locked: bool,
     pub items: Vec<String>,
+    pub todos: Vec<TodoItem>,
 }
 
 impl DeskBoxSpec {
@@ -202,11 +315,13 @@ impl DeskBoxSpec {
             w_dip: BOX_DEFAULT_WIDTH_DIP,
             h_dip: BOX_DEFAULT_HEIGHT_DIP,
             view_mode: BoxViewMode::MediumIcons,
+            note_density: NoteDensity::Standard,
             collapsed: false,
             edge_auto_hide: false,
             auto_hide_header: false,
             locked: false,
             items: Vec::new(),
+            todos: Vec::new(),
         }
     }
 
@@ -229,12 +344,150 @@ impl DeskBoxSpec {
             w_dip: BOX_DEFAULT_WIDTH_DIP,
             h_dip: BOX_DEFAULT_HEIGHT_DIP,
             view_mode: BoxViewMode::MediumIcons,
+            note_density: NoteDensity::Standard,
             collapsed: false,
             edge_auto_hide: false,
             auto_hide_header: false,
             locked: false,
             items: Vec::new(),
+            todos: Vec::new(),
         }
+    }
+
+    pub fn new_todo_note(id: u64, title: impl Into<String>, x_dip: f32, y_dip: f32) -> Self {
+        Self {
+            id,
+            kind: BoxKind::TodoNote,
+            title: title.into(),
+            folder_path: String::new(),
+            monitor_id: String::new(),
+            x_dip,
+            y_dip,
+            w_dip: 300.0,
+            h_dip: 320.0,
+            view_mode: BoxViewMode::MediumIcons,
+            note_density: NoteDensity::Standard,
+            collapsed: false,
+            edge_auto_hide: false,
+            auto_hide_header: false,
+            locked: false,
+            items: Vec::new(),
+            todos: Vec::new(),
+        }
+    }
+
+    /// Ensures all uncompleted todo items stay ordered before completed ones (stable partition).
+    pub fn normalize_todo_order(&mut self) {
+        if self.todos.len() <= 1 {
+            return;
+        }
+        let mut active = Vec::with_capacity(self.todos.len());
+        let mut done = Vec::new();
+        for item in self.todos.drain(..) {
+            if item.done {
+                done.push(item);
+            } else {
+                active.push(item);
+            }
+        }
+        active.extend(done);
+        self.todos = active;
+    }
+
+    /// Number of uncompleted items in the leading uncompleted section.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn uncompleted_todo_count(&self) -> usize {
+        self.todos.iter().take_while(|t| !t.done).count()
+    }
+
+    /// Inserts a new uncompleted todo item right before the completed section and returns its index.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn add_todo(&mut self, raw_text: &str) -> Option<usize> {
+        let trimmed = raw_text.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        self.normalize_todo_order();
+        let insert_idx = self.uncompleted_todo_count();
+        self.todos.insert(
+            insert_idx,
+            TodoItem {
+                text: trimmed.to_string(),
+                done: false,
+            },
+        );
+        Some(insert_idx)
+    }
+
+    /// Toggles `todos[idx].done`, automatically sinking completed items to the bottom
+    /// and restoring unchecked items to the bottom of the uncompleted section.
+    /// Returns the item's new index.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn toggle_todo(&mut self, idx: usize) -> Option<usize> {
+        if idx >= self.todos.len() {
+            return None;
+        }
+        let mut item = self.todos.remove(idx);
+        item.done = !item.done;
+        self.normalize_todo_order();
+        let new_idx = if item.done {
+            self.todos.push(item);
+            self.todos.len() - 1
+        } else {
+            let insert_idx = self.uncompleted_todo_count();
+            self.todos.insert(insert_idx, item);
+            insert_idx
+        };
+        Some(new_idx)
+    }
+
+    /// Updates the text of `todos[idx]` when non-empty after trimming.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn edit_todo(&mut self, idx: usize, raw_text: &str) -> bool {
+        let trimmed = raw_text.trim();
+        if trimmed.is_empty() || idx >= self.todos.len() {
+            return false;
+        }
+        if self.todos[idx].text == trimmed {
+            return false;
+        }
+        self.todos[idx].text = trimmed.to_string();
+        true
+    }
+
+    /// Removes `todos[idx]` immediately.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn remove_todo(&mut self, idx: usize) -> bool {
+        if idx >= self.todos.len() {
+            return false;
+        }
+        self.todos.remove(idx);
+        true
+    }
+
+    /// Removes all completed todo items and returns how many were cleared.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn clear_completed_todos(&mut self) -> usize {
+        let before = self.todos.len();
+        self.todos.retain(|t| !t.done);
+        before - self.todos.len()
+    }
+
+    /// Reorders an uncompleted todo item within the leading uncompleted group.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn reorder_uncompleted_todo(&mut self, from_idx: usize, to_idx: usize) -> bool {
+        self.normalize_todo_order();
+        let active_len = self.uncompleted_todo_count();
+        if active_len < 2 || from_idx >= active_len {
+            return false;
+        }
+        let clamped_to = to_idx.min(active_len - 1);
+        if from_idx == clamped_to {
+            return false;
+        }
+        let moved = self.todos.remove(from_idx);
+        self.todos.insert(clamped_to, moved);
+        true
     }
 
     /// Appends unique normalized paths into a collection box and returns how many were added.
@@ -607,11 +860,30 @@ pub fn to_toml_string(cfg: &DeskBoxConfig) -> String {
             spec.h_dip.max(super::layout::BOX_MIN_HEIGHT_DIP)
         ));
         out.push_str(&format!("view_mode = \"{}\"\n", spec.view_mode.as_str()));
+        if spec.kind == BoxKind::TodoNote || spec.note_density != NoteDensity::Standard {
+            out.push_str(&format!(
+                "note_density = \"{}\"\n",
+                spec.note_density.as_str()
+            ));
+        }
         out.push_str(&format!("collapsed = {}\n", spec.collapsed));
         out.push_str(&format!("edge_auto_hide = {}\n", spec.edge_auto_hide));
         out.push_str(&format!("auto_hide_header = {}\n", spec.auto_hide_header));
         out.push_str(&format!("locked = {}\n", spec.locked));
-        if spec.items.is_empty() {
+        if spec.kind == BoxKind::TodoNote {
+            if spec.todos.is_empty() {
+                out.push_str("todos = []\n");
+            } else {
+                out.push_str("todos = [\n");
+                for todo in &spec.todos {
+                    out.push_str(&format!(
+                        "    \"{}\",\n",
+                        escape_toml_str(&todo.encode_line())
+                    ));
+                }
+                out.push_str("]\n");
+            }
+        } else if spec.items.is_empty() {
             out.push_str("items = []\n");
         } else {
             out.push_str("items = [\n");
@@ -630,6 +902,8 @@ pub fn parse_toml(input: &str) -> DeskBoxConfig {
     let mut cfg = DeskBoxConfig::default();
     let mut cur_box: Option<DeskBoxSpec> = None;
     let mut in_items_array = false;
+    let mut in_todos_array = false;
+    let mut raw_todo_lines: Vec<String> = Vec::new();
 
     for raw_line in input.lines() {
         let stripped = strip_toml_comment(raw_line);
@@ -640,9 +914,17 @@ pub fn parse_toml(input: &str) -> DeskBoxConfig {
 
         if line == "[[boxes]]" {
             in_items_array = false;
-            if let Some(prev) = cur_box.take() {
+            in_todos_array = false;
+            if let Some(mut prev) = cur_box.take() {
+                if !raw_todo_lines.is_empty() {
+                    prev.todos = raw_todo_lines
+                        .drain(..)
+                        .filter_map(|l| TodoItem::decode_line(&l))
+                        .collect();
+                }
                 cfg.boxes.push(prev);
             }
+            raw_todo_lines.clear();
             cur_box = Some(DeskBoxSpec::new_collection(0, "桌面收纳", 48.0, 48.0));
             continue;
         }
@@ -655,6 +937,19 @@ pub fn parse_toml(input: &str) -> DeskBoxConfig {
                 }
             } else {
                 in_items_array = !line.contains(']');
+            }
+            continue;
+        }
+        if in_todos_array {
+            let ended = parse_array_fragment(line, &mut raw_todo_lines);
+            if ended {
+                in_todos_array = false;
+                if let Some(ref mut spec) = cur_box {
+                    spec.todos = raw_todo_lines
+                        .drain(..)
+                        .filter_map(|l| TodoItem::decode_line(&l))
+                        .collect();
+                }
             }
             continue;
         }
@@ -732,6 +1027,13 @@ pub fn parse_toml(input: &str) -> DeskBoxConfig {
                         }
                     }
                 }
+                "note_density" => {
+                    if let Some(s) = parse_toml_string_literal(val) {
+                        if let Some(d) = NoteDensity::from_str(&s) {
+                            spec.note_density = d;
+                        }
+                    }
+                }
                 "collapsed" => {
                     if let Some(b) = parse_bool(val) {
                         spec.collapsed = b;
@@ -758,6 +1060,21 @@ pub fn parse_toml(input: &str) -> DeskBoxConfig {
                         let ended = parse_array_fragment(after_open, &mut spec.items);
                         if !ended {
                             in_items_array = true;
+                        }
+                    }
+                }
+                "todos" => {
+                    if let Some(after_open) = val.strip_prefix('[') {
+                        spec.todos.clear();
+                        raw_todo_lines.clear();
+                        let ended = parse_array_fragment(after_open, &mut raw_todo_lines);
+                        if ended {
+                            spec.todos = raw_todo_lines
+                                .drain(..)
+                                .filter_map(|l| TodoItem::decode_line(&l))
+                                .collect();
+                        } else {
+                            in_todos_array = true;
                         }
                     }
                 }
@@ -792,7 +1109,13 @@ pub fn parse_toml(input: &str) -> DeskBoxConfig {
         }
     }
 
-    if let Some(last) = cur_box.take() {
+    if let Some(mut last) = cur_box.take() {
+        if !raw_todo_lines.is_empty() {
+            last.todos = raw_todo_lines
+                .drain(..)
+                .filter_map(|l| TodoItem::decode_line(&l))
+                .collect();
+        }
         cfg.boxes.push(last);
     }
 
@@ -818,7 +1141,14 @@ pub fn parse_toml(input: &str) -> DeskBoxConfig {
         if spec.kind == BoxKind::FolderPortal {
             spec.title = folder_portal_display_name(&spec.folder_path);
         } else if spec.title.trim().is_empty() {
-            spec.title = "桌面收纳".to_string();
+            spec.title = if spec.kind == BoxKind::TodoNote {
+                "新建便签".to_string()
+            } else {
+                "桌面收纳".to_string()
+            };
+        }
+        if spec.kind == BoxKind::TodoNote {
+            spec.normalize_todo_order();
         }
     }
     cfg.next_box_id = next_id;
@@ -1224,5 +1554,49 @@ items = ['C:\Recovered\[ok]\b.txt']
         assert_eq!(parsed.boxes[1].items, vec![r"C:\Broken\a.txt"]);
         assert_eq!(parsed.boxes[2].title, "RecoveredAfterUnclosed");
         assert_eq!(parsed.boxes[2].items, vec![r"C:\Recovered\[ok]\b.txt"]);
+    }
+
+    #[test]
+    fn todo_note_toml_roundtrip_and_auto_sink_reorder_behave_cleanly() {
+        let mut note = DeskBoxSpec::new_todo_note(7, "今日待办", 100.0, 120.0);
+        note.note_density = NoteDensity::Relaxed;
+        assert_eq!(note.add_todo("  买咖啡  "), Some(0));
+        assert_eq!(note.add_todo("写设计方案"), Some(1));
+        assert_eq!(note.add_todo("回复邮件"), Some(2));
+        assert_eq!(note.add_todo("   "), None);
+
+        // Checking item 0 sinks it to bottom.
+        assert_eq!(note.toggle_todo(0), Some(2));
+        assert_eq!(note.todos[0].text, "写设计方案");
+        assert!(!note.todos[0].done);
+        assert_eq!(note.todos[1].text, "回复邮件");
+        assert_eq!(note.todos[2].text, "买咖啡");
+        assert!(note.todos[2].done);
+
+        // Reordering active items clamps within the uncompleted section.
+        assert!(note.reorder_uncompleted_todo(0, 5));
+        assert_eq!(note.todos[0].text, "回复邮件");
+        assert_eq!(note.todos[1].text, "写设计方案");
+        assert!(note.todos[2].done);
+
+        // Round-trip through TOML preserves kind, density, order, and done flags.
+        let mut cfg = DeskBoxConfig::default();
+        cfg.enabled = true;
+        cfg.boxes.push(note.clone());
+        let toml = to_toml_string(&cfg);
+        let parsed = parse_toml(&toml);
+        assert_eq!(parsed.boxes.len(), 1);
+        assert_eq!(parsed.boxes[0].kind, BoxKind::TodoNote);
+        assert_eq!(parsed.boxes[0].note_density, NoteDensity::Relaxed);
+        assert_eq!(parsed.boxes[0].todos, note.todos);
+
+        // Unchecking restores to end of uncompleted group, and clear_completed removes done items.
+        let mut parsed_note = parsed.boxes[0].clone();
+        assert_eq!(parsed_note.toggle_todo(2), Some(2));
+        assert!(!parsed_note.todos[2].done);
+        assert_eq!(parsed_note.clear_completed_todos(), 0);
+        parsed_note.toggle_todo(0);
+        assert_eq!(parsed_note.clear_completed_todos(), 1);
+        assert_eq!(parsed_note.todos.len(), 2);
     }
 }

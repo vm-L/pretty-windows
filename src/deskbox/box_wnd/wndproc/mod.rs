@@ -13,11 +13,10 @@ use mouse_move::{handle_capture_changed, handle_mouse_leave, handle_mouse_move};
 
 use super::{
     BoxInner, BoxMenuAction, BoxMenuContext, BoxMenuKind, BoxWndUserData, InlineEditMode,
-    BOX_MENU_CLOSED_CODE, HOST_CMD_DELETE_BOX, HOST_CMD_NEW_COLLECTION, HOST_CMD_NEW_FOLDER_PORTAL,
-    TIMER_BOX_ANIM_ID, TIMER_HOVER_COLLAPSE_ID, TIMER_HOVER_MENU_ID, TIMER_TOOLTIP_ID,
-    WM_APP_DESKBOX_DIR_CHANGED, WM_APP_DESKBOX_DIR_LOADED, WM_APP_DESKBOX_DROP,
-    WM_APP_DESKBOX_HOST_CMD, WM_APP_DESKBOX_ICON_READY, WM_APP_DESKBOX_MENU_ACTION,
-    WM_APP_DESKBOX_ZORDER_SYNC,
+    BOX_MENU_CLOSED_CODE, HOST_CMD_DELETE_BOX, TIMER_BOX_ANIM_ID, TIMER_HOVER_COLLAPSE_ID,
+    TIMER_HOVER_MENU_ID, TIMER_TOOLTIP_ID, WM_APP_DESKBOX_DIR_CHANGED, WM_APP_DESKBOX_DIR_LOADED,
+    WM_APP_DESKBOX_DROP, WM_APP_DESKBOX_HOST_CMD, WM_APP_DESKBOX_ICON_READY,
+    WM_APP_DESKBOX_MENU_ACTION, WM_APP_DESKBOX_ZORDER_SYNC,
 };
 use crate::deskbox::config::{normalize_path_key, BoxKind};
 use crate::deskbox::desktop::{
@@ -440,6 +439,16 @@ pub(in super::super) unsafe extern "system" fn deskbox_wnd_proc(
         WM_RBUTTONDOWN => handle_rbutton_down(hwnd, &rc, &pending_shell_menu, lparam),
         WM_RBUTTONUP => handle_rbutton_up(hwnd, &rc, &active_shell_menu, &pending_shell_menu, lparam),
         WM_MOUSEWHEEL => {
+            let commit_todo_edit = rc.try_borrow().is_ok_and(|st| {
+                !st.inline_edit_hwnd.is_invalid()
+                    && matches!(
+                        st.inline_edit_mode,
+                        Some(InlineEditMode::TodoNew | InlineEditMode::TodoEdit(_))
+                    )
+            });
+            if commit_todo_edit {
+                finish_inline_edit(&rc, true);
+            }
             if let Ok(mut st) = rc.try_borrow_mut() {
                 st.hide_tooltip();
                 st.cancel_pending_hover_menu();
@@ -470,7 +479,7 @@ pub(in super::super) unsafe extern "system" fn deskbox_wnd_proc(
                     return LRESULT(0);
                 }
                 let ctrl = GetKeyState(VK_CONTROL.0 as i32) < 0;
-                if ctrl && (vk == b'A' as u16) {
+                if ctrl && (vk == b'A' as u16) && !st.is_todo_note() {
                     st.selected = (0..st.items.len()).collect();
                     let _ = st.render();
                 } else if ctrl && (vk == b'F' as u16) {
@@ -574,12 +583,19 @@ pub(in super::super) unsafe extern "system" fn deskbox_wnd_proc(
             if !paths.is_empty() {
                 let ctrl_down = GetKeyState(VK_CONTROL.0 as i32) < 0;
                 if let Ok(st) = rc.try_borrow() {
-                    let is_collection = st.spec.kind == BoxKind::Collection;
-                    st.drop_shared.push_drop(crate::deskbox::dnd::DroppedFilesPayload {
-                        paths,
-                        copy: is_collection || ctrl_down,
-                    });
-                    let _ = PostMessageW(hwnd, WM_APP_DESKBOX_DROP, WPARAM(DROP_EVENT_FILES), LPARAM(0));
+                    if st.spec.kind != BoxKind::TodoNote {
+                        let is_collection = st.spec.kind == BoxKind::Collection;
+                        st.drop_shared.push_drop(crate::deskbox::dnd::DroppedFilesPayload {
+                            paths,
+                            copy: is_collection || ctrl_down,
+                        });
+                        let _ = PostMessageW(
+                            hwnd,
+                            WM_APP_DESKBOX_DROP,
+                            WPARAM(DROP_EVENT_FILES),
+                            LPARAM(0),
+                        );
+                    }
                 }
             }
             LRESULT(0)
@@ -641,6 +657,7 @@ pub(in super::super) unsafe extern "system" fn deskbox_wnd_proc(
                                     portal_copy_op = Some((external, dest_dir, payload.copy));
                                 }
                             }
+                            BoxKind::TodoNote => {}
                         }
                     }
                     if let Some((srcs, dest_dir, copy)) = portal_copy_op {
@@ -684,12 +701,6 @@ pub(in super::super) unsafe extern "system" fn deskbox_wnd_proc(
 
             if let Ok(mut st) = rc.try_borrow_mut() {
                 match action {
-                    BoxMenuAction::NewCollection => {
-                        host_cmd = Some((st.host_hwnd, HOST_CMD_NEW_COLLECTION, st.spec.id));
-                    }
-                    BoxMenuAction::NewFolderPortal => {
-                        host_cmd = Some((st.host_hwnd, HOST_CMD_NEW_FOLDER_PORTAL, st.spec.id));
-                    }
                     BoxMenuAction::SetView(view) => {
                         if st.spec.view_mode != view {
                             st.spec.view_mode = view;
@@ -698,6 +709,9 @@ pub(in super::super) unsafe extern "system" fn deskbox_wnd_proc(
                             st.persist_to_host();
                             let _ = st.render();
                         }
+                    }
+                    BoxMenuAction::SetNoteDensity(density) => {
+                        st.set_note_density(density);
                     }
                     BoxMenuAction::SetSort(sort) => {
                         st.apply_one_shot_sort(sort);
@@ -718,6 +732,9 @@ pub(in super::super) unsafe extern "system" fn deskbox_wnd_proc(
                     }
                     BoxMenuAction::CleanMissing => {
                         st.clean_missing_collection_items();
+                    }
+                    BoxMenuAction::ClearCompletedTodos => {
+                        st.clear_completed_todos();
                     }
                     BoxMenuAction::ConfirmDeleteBox => {
                         host_cmd = Some((st.host_hwnd, HOST_CMD_DELETE_BOX, st.spec.id));
@@ -754,9 +771,19 @@ pub(in super::super) unsafe extern "system" fn deskbox_wnd_proc(
                     let live_text = read_edit_text(ctrl_hwnd);
                     if let Ok(mut st) = rc.try_borrow_mut() {
                         st.inline_edit_caret_visible = true;
-                        if st.inline_edit_mode == Some(InlineEditMode::Search) {
-                            st.search_query = live_text;
-                            st.apply_search_filter();
+                        match st.inline_edit_mode {
+                            Some(InlineEditMode::Search) => {
+                                st.search_query = live_text;
+                                st.apply_search_filter();
+                            }
+                            Some(InlineEditMode::TodoNew | InlineEditMode::TodoEdit(_)) => {
+                                st.todo_inline_draft_text = live_text;
+                                st.todo_heights_key = None;
+                                st.bump_content_rev();
+                                st.refresh_todo_row_heights();
+                                st.sync_todo_inline_edit_proxy_bounds();
+                            }
+                            _ => {}
                         }
                         let _ = st.render();
                     }

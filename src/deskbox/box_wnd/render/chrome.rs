@@ -141,10 +141,15 @@ impl BoxInner {
             has_live_blur: self.has_live_blur,
             transparency_enabled: self.transparency_enabled,
             view_mode: self.spec.view_mode,
+            note_density: self.spec.note_density,
             auto_hide_header: self.spec.auto_hide_header,
             scroll_y_px: self.scroll_y.round() as i32,
             selected_count: self.selected.len(),
-            item_count: self.items.len(),
+            item_count: if self.is_todo_note() {
+                self.visible_todo_slots.len()
+            } else {
+                self.items.len()
+            },
             content_rev: self.content_rev,
         };
         if self.anim_body_key == Some(key) {
@@ -153,12 +158,20 @@ impl BoxInner {
             }
         }
 
+        let is_note = self.is_todo_note();
         let full_layout = DeskBoxLayout::compute(DeskBoxLayoutParams {
             width_dip: self.spec.w_dip,
             height_dip: self.spec.h_dip,
             dpi: self.dpi,
-            item_count: self.items.len(),
+            item_count: if is_note {
+                self.visible_todo_slots.len()
+            } else {
+                self.items.len()
+            },
             view_mode: self.spec.view_mode,
+            is_todo_note: is_note,
+            note_density: self.spec.note_density,
+            todo_row_heights_px: is_note.then_some(self.todo_row_heights_px.as_slice()),
             scroll_y: self.scroll_y,
             can_go_back: self.can_go_back(),
             show_item_remove: self.spec.kind == BoxKind::Collection,

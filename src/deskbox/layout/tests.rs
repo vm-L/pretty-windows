@@ -5,13 +5,16 @@ fn test_params(
     view_mode: BoxViewMode,
     collapsed: bool,
     show_header_actions: bool,
-) -> DeskBoxLayoutParams {
+) -> DeskBoxLayoutParams<'static> {
     DeskBoxLayoutParams {
         width_dip: 340.0,
         height_dip: 300.0,
         dpi: 96,
         item_count,
         view_mode,
+        is_todo_note: false,
+        note_density: NoteDensity::Standard,
+        todo_row_heights_px: None,
         scroll_y: 0.0,
         can_go_back: false,
         show_item_remove: true,
@@ -34,8 +37,7 @@ fn deskbox_layout_handles_all_view_modes_scroll_and_hit_zones() {
         let layout = DeskBoxLayout::compute(p);
         assert!(layout.header_rect.bottom < layout.content_rect.top);
         assert!(layout.back_btn_rect.right < layout.title_rect.left);
-        assert!(layout.title_rect.right < layout.new_btn_rect.left);
-        assert!(layout.new_btn_rect.right < layout.sort_btn_rect.left);
+        assert!(layout.title_rect.right < layout.sort_btn_rect.left);
         assert!(layout.sort_btn_rect.right < layout.view_btn_rect.left);
         assert!(layout.view_btn_rect.right < layout.lock_btn_rect.left);
         assert!(layout.lock_btn_rect.right < layout.collapse_btn_rect.left);
@@ -66,13 +68,12 @@ fn deskbox_layout_handles_all_view_modes_scroll_and_hit_zones() {
         assert_eq!(layout.hit_test(icx, icy), BoxHitZone::Item(first.index));
     }
 
-    // Hover active on header reveals all 6 buttons and keeps their top pixels clickable
+    // Hover active on header reveals all 5 buttons and keeps their top pixels clickable
     let mut ph = test_params(3, BoxViewMode::MediumIcons, false, true);
     ph.dpi = 144;
     let hovered = DeskBoxLayout::compute(ph);
     assert_eq!(hovered.max_scroll, 0.0);
     for (rect, expected) in [
-        (hovered.new_btn_rect, BoxHitZone::NewButton),
         (hovered.sort_btn_rect, BoxHitZone::SortButton),
         (hovered.view_btn_rect, BoxHitZone::ViewButton),
         (hovered.lock_btn_rect, BoxHitZone::LockButton),
@@ -89,7 +90,7 @@ fn deskbox_layout_handles_all_view_modes_scroll_and_hit_zones() {
     let mut pr = test_params(3, BoxViewMode::MediumIcons, false, false);
     pr.dpi = 144;
     let resting = DeskBoxLayout::compute(pr);
-    assert_eq!(resting.new_btn_rect.width(), 0.0);
+    assert_eq!(resting.sort_btn_rect.width(), 0.0);
     assert_eq!(resting.delete_btn_rect.width(), 0.0);
     assert!(resting.title_rect.right > hovered.title_rect.right + 40.0);
     let resting_right_title_x = resting.card_rect.right - 20.0;
@@ -488,8 +489,8 @@ fn auto_fit_size_displays_all_icons_without_scrollbar_across_dpis() {
                     count,
                     "auto-fit did not show all items (mode={mode:?}, count={count}, dpi={dpi})"
                 );
-                // All 6 action buttons must remain visible with room for the title.
-                assert!(layout.new_btn_rect.width() > 1.0);
+                // All 5 action buttons must remain visible with room for the title.
+                assert!(layout.sort_btn_rect.width() > 1.0);
                 assert!(layout.delete_btn_rect.width() > 1.0);
                 assert!(layout.title_rect.width() >= estimate_title_width_dip("桌面收纳") * layout.scale - 2.0);
                 assert_eq!(
@@ -507,7 +508,6 @@ fn auto_fit_size_displays_all_icons_without_scrollbar_across_dpis() {
     tiny.dpi = 120;
     let tiny_layout = DeskBoxLayout::compute(tiny);
     for btn in [
-        tiny_layout.new_btn_rect,
         tiny_layout.sort_btn_rect,
         tiny_layout.view_btn_rect,
         tiny_layout.lock_btn_rect,
@@ -582,4 +582,82 @@ fn fractional_dpi_layout_and_clamp_share_exact_shadow_padding() {
         assert_eq!(layout.card_rect.left, expected_pad);
         assert_eq!(layout.card_rect.top, expected_pad);
     }
+}
+
+#[test]
+fn todo_note_layout_omits_sort_pins_add_bar_and_hits_three_columns() {
+    let heights = [31.0f32, 52.0, 31.0, 70.0];
+    let p = DeskBoxLayoutParams {
+        width_dip: 300.0,
+        height_dip: 260.0,
+        dpi: 96,
+        item_count: heights.len(),
+        view_mode: BoxViewMode::MediumIcons,
+        is_todo_note: true,
+        note_density: NoteDensity::Standard,
+        todo_row_heights_px: Some(&heights),
+        scroll_y: 0.0,
+        can_go_back: false,
+        show_item_remove: false,
+        collapsed: false,
+        show_header_actions: true,
+        locked: false,
+        auto_hide_header: false,
+        header_visible: true,
+        search_active: false,
+        card_height_override_px: None,
+    };
+    let layout = DeskBoxLayout::compute(p);
+    assert!(layout.is_todo_note);
+    assert_eq!(layout.sort_btn_rect.width(), 0.0);
+    assert!(layout.view_btn_rect.width() > 1.0);
+    assert!(layout.lock_btn_rect.width() > 1.0);
+    assert!(layout.collapse_btn_rect.width() > 1.0);
+    assert!(layout.delete_btn_rect.width() > 1.0);
+    assert!(layout.todo_add_btn_rect.height() >= 24.0);
+    assert!(layout.content_rect.bottom < layout.todo_add_btn_rect.top);
+    assert_eq!(layout.visible_todo_rows.len(), 4);
+    assert!((layout.visible_todo_rows[1].rect.height() - 52.0).abs() < 0.1);
+    assert!((layout.visible_todo_rows[3].rect.height() - 70.0).abs() < 0.1);
+
+    let r0 = &layout.visible_todo_rows[0];
+    assert!(r0.checkbox_rect.right <= r0.text_rect.left + 2.0);
+    assert!(r0.text_rect.right <= r0.edit_btn_rect.left + 2.0);
+    assert!(r0.edit_btn_rect.right < r0.delete_btn_rect.left);
+
+    assert_eq!(
+        layout.hit_test(
+            (r0.checkbox_rect.left + r0.checkbox_rect.right) * 0.5,
+            (r0.checkbox_rect.top + r0.checkbox_rect.bottom) * 0.5,
+        ),
+        BoxHitZone::TodoCheckbox(0)
+    );
+    assert_eq!(
+        layout.hit_test(
+            (r0.text_rect.left + r0.text_rect.right) * 0.5,
+            (r0.text_rect.top + r0.text_rect.bottom) * 0.5,
+        ),
+        BoxHitZone::TodoRow(0)
+    );
+    assert_eq!(
+        layout.hit_test(
+            (r0.edit_btn_rect.left + r0.edit_btn_rect.right) * 0.5,
+            (r0.edit_btn_rect.top + r0.edit_btn_rect.bottom) * 0.5,
+        ),
+        BoxHitZone::TodoEdit(0)
+    );
+    assert_eq!(
+        layout.hit_test(
+            (r0.delete_btn_rect.left + r0.delete_btn_rect.right) * 0.5,
+            (r0.delete_btn_rect.top + r0.delete_btn_rect.bottom) * 0.5,
+        ),
+        BoxHitZone::TodoDelete(0)
+    );
+    assert_eq!(
+        layout.hit_test(
+            (layout.todo_add_btn_rect.left + layout.todo_add_btn_rect.right) * 0.5,
+            (layout.todo_add_btn_rect.top + layout.todo_add_btn_rect.bottom) * 0.5,
+        ),
+        BoxHitZone::TodoAddButton
+    );
 }

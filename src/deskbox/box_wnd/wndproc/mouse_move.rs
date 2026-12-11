@@ -454,6 +454,56 @@ pub(super) unsafe fn handle_mouse_move(
                     }
                 }
             }
+            Some(DragAction::PendingTodoDrag {
+                vis_idx,
+                todo_idx,
+                start_client,
+            }) => {
+                let thr_x = GetSystemMetrics(SM_CXDRAG).max(5);
+                let thr_y = GetSystemMetrics(SM_CYDRAG).max(5);
+                if (cx - start_client.x).abs() >= thr_x || (cy - start_client.y).abs() >= thr_y {
+                    let uncompleted = st.spec.uncompleted_todo_count();
+                    if !st.search_active && uncompleted > 1 && todo_idx < uncompleted {
+                        let layout = st.current_layout();
+                        let raw_target = layout
+                            .drop_target_index_at(cx as f32, cy as f32, uncompleted)
+                            .unwrap_or(vis_idx);
+                        let target_vis_idx = raw_target.min(uncompleted - 1);
+                        st.drag = Some(DragAction::ReorderTodo {
+                            from_vis_idx: vis_idx,
+                            from_todo_idx: todo_idx,
+                            target_vis_idx,
+                        });
+                        let _ = st.render();
+                    } else {
+                        st.drag = None;
+                        let _ = ReleaseCapture();
+                    }
+                }
+            }
+            Some(DragAction::ReorderTodo {
+                from_vis_idx,
+                from_todo_idx,
+                target_vis_idx,
+            }) => {
+                let uncompleted = st.spec.uncompleted_todo_count();
+                if uncompleted > 1 {
+                    let layout = st.current_layout();
+                    if let Some(raw_target) =
+                        layout.drop_target_index_at(cx as f32, cy as f32, uncompleted)
+                    {
+                        let clamped = raw_target.min(uncompleted - 1);
+                        if clamped != target_vis_idx {
+                            st.drag = Some(DragAction::ReorderTodo {
+                                from_vis_idx,
+                                from_todo_idx,
+                                target_vis_idx: clamped,
+                            });
+                            let _ = st.render();
+                        }
+                    }
+                }
+            }
             Some(DragAction::Marquee { anchor_client, .. }) => {
                 st.drag = Some(DragAction::Marquee {
                     anchor_client,
@@ -534,7 +584,6 @@ pub(super) unsafe fn handle_mouse_move(
                 let next_hover = match hit {
                     BoxHitZone::BackButton => Some(HoverTarget::BackButton),
                     BoxHitZone::SearchClearButton => Some(HoverTarget::SearchClearButton),
-                    BoxHitZone::NewButton => Some(HoverTarget::NewButton),
                     BoxHitZone::SortButton => Some(HoverTarget::SortButton),
                     BoxHitZone::ViewButton => Some(HoverTarget::ViewButton),
                     BoxHitZone::LockButton => Some(HoverTarget::LockButton),
@@ -542,6 +591,11 @@ pub(super) unsafe fn handle_mouse_move(
                     BoxHitZone::DeleteButton => Some(HoverTarget::DeleteButton),
                     BoxHitZone::Item(idx) => Some(HoverTarget::Item(idx)),
                     BoxHitZone::ItemRemove(idx) => Some(HoverTarget::ItemRemove(idx)),
+                    BoxHitZone::TodoCheckbox(idx) => Some(HoverTarget::TodoCheckbox(idx)),
+                    BoxHitZone::TodoEdit(idx) => Some(HoverTarget::TodoEdit(idx)),
+                    BoxHitZone::TodoDelete(idx) => Some(HoverTarget::TodoDelete(idx)),
+                    BoxHitZone::TodoRow(idx) => Some(HoverTarget::TodoRow(idx)),
+                    BoxHitZone::TodoAddButton => Some(HoverTarget::TodoAddButton),
                     _ => None,
                 };
                 if st
@@ -570,11 +624,7 @@ pub(super) unsafe fn handle_mouse_move(
                         let open_kind = st.open_menu_kind_for_self();
                         let header_menu_open = matches!(
                             open_kind,
-                            Some(
-                                BoxMenuKind::NewBox
-                                    | BoxMenuKind::Sort
-                                    | BoxMenuKind::ViewAndTools
-                            )
+                            Some(BoxMenuKind::Sort | BoxMenuKind::ViewAndTools)
                         );
                         let suppressed = st.suppress_hover_menu_btn == next_hover;
                         if !suppressed
@@ -678,6 +728,9 @@ pub(super) unsafe fn handle_mouse_move(
                 st.apply_sibling_chain_rects(&siblings, chain_work, chain_dpi);
             }
             if is_resize {
+                if st.is_todo_note() {
+                    st.refresh_todo_row_heights();
+                }
                 let _ = st.render();
             }
         }

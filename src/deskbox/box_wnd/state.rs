@@ -4,11 +4,15 @@ use super::{
     BoxContextMenu, BoxMenuContext, BoxMenuKind, BoxTooltip, TIMER_BOX_ANIM_ID,
     TIMER_HOVER_COLLAPSE_ID, TIMER_HOVER_MENU_ID, TIMER_TOOLTIP_ID,
 };
-use crate::deskbox::config::{folder_portal_display_name, BoxKind, BoxViewMode, DeskBoxSpec};
+use crate::deskbox::config::{
+    folder_portal_display_name, BoxKind, BoxViewMode, DeskBoxSpec, NoteDensity,
+};
 use crate::deskbox::dnd::DropTargetShared;
 use crate::deskbox::icons::{IconService, RtIconBitmaps};
 use crate::deskbox::layout::{
-    compute_max_scroll_px, DeskBoxLayout, DeskBoxLayoutParams, ResizeEdge, BOX_MIN_HEIGHT_DIP,
+    compute_max_scroll_px, compute_todo_max_scroll_px, estimate_todo_row_height_px,
+    todo_text_column_width_px, DeskBoxLayout, DeskBoxLayoutParams, NoteDensityMetrics, ResizeEdge,
+    BOX_HEADER_H_DIP, BOX_MIN_HEIGHT_DIP, BOX_MIN_WIDTH_DIP,
 };
 use crate::deskbox::shell_menu::{ActiveShellMenu, PreparedShellMenu};
 use crate::deskbox::snap::{BoxRectPx, ChainBoxNode, DockEdge};
@@ -41,8 +45,8 @@ use windows::Win32::Graphics::Direct2D::{
 };
 use windows::Win32::Graphics::DirectWrite::{
     IDWriteFactory, IDWriteTextFormat, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
-    DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER,
-    DWRITE_WORD_WRAPPING_WRAP,
+    DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TRIMMING,
+    DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_WRAP,
 };
 use windows::Win32::Graphics::Gdi::HFONT;
 use windows::Win32::System::Ole::RevokeDragDrop;
@@ -118,6 +122,7 @@ pub(super) struct AnimBodyCacheKey {
     pub has_live_blur: bool,
     pub transparency_enabled: bool,
     pub view_mode: BoxViewMode,
+    pub note_density: NoteDensity,
     pub auto_hide_header: bool,
     pub scroll_y_px: i32,
     pub selected_count: usize,
@@ -131,11 +136,16 @@ pub(super) struct DirScanPayload {
     pub dir_missing: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum TodoDisplaySlot {
+    Existing(usize),
+    NewDraft,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum HoverTarget {
     BackButton,
     SearchClearButton,
-    NewButton,
     SortButton,
     ViewButton,
     LockButton,
@@ -143,12 +153,19 @@ pub(super) enum HoverTarget {
     DeleteButton,
     Item(usize),
     ItemRemove(usize),
+    TodoCheckbox(usize),
+    TodoEdit(usize),
+    TodoDelete(usize),
+    TodoRow(usize),
+    TodoAddButton,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum InlineEditMode {
     Rename,
     Search,
+    TodoNew,
+    TodoEdit(usize),
 }
 
 #[derive(Clone, Copy)]
@@ -176,6 +193,16 @@ pub(super) enum DragAction {
     ReorderItem {
         from_idx: usize,
         target_idx: usize,
+    },
+    PendingTodoDrag {
+        vis_idx: usize,
+        todo_idx: usize,
+        start_client: POINT,
+    },
+    ReorderTodo {
+        from_vis_idx: usize,
+        from_todo_idx: usize,
+        target_vis_idx: usize,
     },
     PendingRemoveClick {
         item_idx: usize,
@@ -279,6 +306,7 @@ pub(super) struct BoxInner {
     pub cached_grid_fmt: Option<(u32, IDWriteTextFormat)>,
     pub cached_list_fmt: Option<(u32, IDWriteTextFormat)>,
     pub cached_hint_fmt: Option<(u32, IDWriteTextFormat)>,
+    pub cached_note_fmt: Option<(u32, NoteDensity, IDWriteTextFormat)>,
     pub text_layout_cache: HashMap<
         (String, i32, i32, u8, u32),
         windows::Win32::Graphics::DirectWrite::IDWriteTextLayout,
@@ -286,6 +314,10 @@ pub(super) struct BoxInner {
 
     pub all_items: Vec<BoxDisplayItem>,
     pub items: Vec<BoxDisplayItem>,
+    pub visible_todo_slots: Vec<TodoDisplaySlot>,
+    pub todo_row_heights_px: Vec<f32>,
+    pub todo_heights_key: Option<(i32, u32, NoteDensity, u32)>,
+    pub todo_inline_draft_text: String,
     pub nav_stack: Vec<PathBuf>,
     pub dir_manual_orders: HashMap<String, Vec<String>>,
     pub selected: HashSet<usize>,
@@ -476,8 +508,11 @@ impl BoxInner {
         BoxMenuContext {
             kind: self.spec.kind,
             view_mode: self.spec.view_mode,
+            note_density: self.spec.note_density,
             edge_auto_hide: self.spec.edge_auto_hide,
             has_missing: self.has_missing_items(),
+            has_completed_todos: self.spec.kind == BoxKind::TodoNote
+                && self.spec.todos.iter().any(|t| t.done),
         }
     }
 
@@ -501,14 +536,15 @@ impl BoxInner {
             )),
             HoverTarget::CollapseButton if layout.collapse_btn_rect.width() > 1.0 => Some((
                 layout.collapse_btn_rect,
-                if self.spec.collapsed {
-                    "展开收纳格"
-                } else {
-                    "收起收纳格"
+                match (self.spec.kind == BoxKind::TodoNote, self.spec.collapsed) {
+                    (true, true) => "展开便签",
+                    (true, false) => "收起便签",
+                    (false, true) => "展开收纳格",
+                    (false, false) => "收起收纳格",
                 },
             )),
             HoverTarget::DeleteButton if layout.delete_btn_rect.width() > 1.0 => {
-                Some((layout.delete_btn_rect, "删除收纳格"))
+                Some((layout.delete_btn_rect, "删除"))
             }
             HoverTarget::SearchClearButton if layout.search_clear_btn_rect.width() > 1.0 => {
                 Some((layout.search_clear_btn_rect, "清除搜索"))
@@ -518,6 +554,19 @@ impl BoxInner {
                 .iter()
                 .find(|c| c.index == idx && c.remove_btn_rect.width() > 1.0)
                 .map(|c| (c.remove_btn_rect, "移出收纳格")),
+            HoverTarget::TodoEdit(idx) => layout
+                .visible_todo_rows
+                .iter()
+                .find(|r| r.index == idx && r.edit_btn_rect.width() > 1.0)
+                .map(|r| (r.edit_btn_rect, "编辑")),
+            HoverTarget::TodoDelete(idx) => layout
+                .visible_todo_rows
+                .iter()
+                .find(|r| r.index == idx && r.delete_btn_rect.width() > 1.0)
+                .map(|r| (r.delete_btn_rect, "删除")),
+            HoverTarget::TodoAddButton if layout.todo_add_btn_rect.height() > 1.0 => {
+                Some((layout.todo_add_btn_rect, "新建待办"))
+            }
             _ => None,
         }
     }
@@ -527,9 +576,6 @@ impl BoxInner {
         layout: &DeskBoxLayout,
     ) -> Option<(BoxMenuKind, RectF)> {
         match target {
-            HoverTarget::NewButton if layout.new_btn_rect.width() > 1.0 => {
-                Some((BoxMenuKind::NewBox, layout.new_btn_rect))
-            }
             HoverTarget::SortButton if layout.sort_btn_rect.width() > 1.0 => {
                 Some((BoxMenuKind::Sort, layout.sort_btn_rect))
             }
@@ -564,8 +610,16 @@ impl BoxInner {
         self.spec.edge_auto_hide && self.edge_slide_spring.pos <= 0.015
     }
 
+    pub(super) fn is_header_inline_edit_active(&self) -> bool {
+        !self.inline_edit_hwnd.is_invalid()
+            && matches!(
+                self.inline_edit_mode,
+                Some(InlineEditMode::Rename | InlineEditMode::Search)
+            )
+    }
+
     pub(super) fn should_show_header_actions(&self) -> bool {
-        self.inline_edit_hwnd.is_invalid()
+        !self.is_header_inline_edit_active()
             && !self.search_active
             && (self.header_hovered || self.open_menu_kind_for_self().is_some())
     }
@@ -575,7 +629,7 @@ impl BoxInner {
             || self.is_visually_collapsed()
             || self.header_hovered
             || self.search_active
-            || !self.inline_edit_hwnd.is_invalid()
+            || self.is_header_inline_edit_active()
             || self.open_menu_kind_for_self().is_some()
     }
 
@@ -587,6 +641,7 @@ impl BoxInner {
                 (layout.title_rect.left - 4.0 * s).max(layout.card_rect.left + 6.0 * s)
             }
             InlineEditMode::Search => layout.card_rect.left + 8.0 * s,
+            InlineEditMode::TodoNew | InlineEditMode::TodoEdit(_) => layout.content_rect.left,
         };
         let right = (layout.card_rect.right - 8.0 * s).max(left + 60.0 * s);
         RectF::new(left, cy - 11.5 * s, right, cy + 11.5 * s)
@@ -596,13 +651,138 @@ impl BoxInner {
         self.spec.collapsed && !self.hover_expanded
     }
 
+    pub(super) fn is_todo_note(&self) -> bool {
+        self.spec.kind == BoxKind::TodoNote
+    }
+
+    pub(super) fn todo_slot_display_text(&self, slot: TodoDisplaySlot) -> &str {
+        match slot {
+            TodoDisplaySlot::NewDraft => self.todo_inline_draft_text.as_str(),
+            TodoDisplaySlot::Existing(idx) => {
+                if self.inline_edit_mode == Some(InlineEditMode::TodoEdit(idx))
+                    && !self.inline_edit_hwnd.is_invalid()
+                {
+                    self.todo_inline_draft_text.as_str()
+                } else {
+                    self.spec.todos.get(idx).map_or("", |t| t.text.as_str())
+                }
+            }
+        }
+    }
+
+    pub(super) fn ensure_note_format(
+        &mut self,
+        s: f32,
+    ) -> windows::core::Result<IDWriteTextFormat> {
+        let density = self.spec.note_density;
+        if let Some((d, dens, ref fmt)) = self.cached_note_fmt {
+            if d == self.dpi && dens == density {
+                return Ok(fmt.clone());
+            }
+        }
+        let nm = NoteDensityMetrics::for_density(density, s);
+        let fmt = create_note_text_format(&self.dwrite_factory, nm.font_px)?;
+        self.cached_note_fmt = Some((self.dpi, density, fmt.clone()));
+        Ok(fmt)
+    }
+
+    /// Re-measures wrapped DirectWrite row heights for every visible todo slot at the current
+    /// card width, DPI, and density (two-pass scrollbar width check so wrapped line counts never shift).
+    pub(super) fn refresh_todo_row_heights(&mut self) {
+        if !self.is_todo_note() {
+            self.todo_row_heights_px.clear();
+            self.todo_heights_key = None;
+            return;
+        }
+        let s = (self.dpi.max(96) as f32) / 96.0;
+        let card_w_px = (self.spec.w_dip.max(BOX_MIN_WIDTH_DIP) * s).round();
+        let card_h_px = (self.spec.h_dip.max(BOX_MIN_HEIGHT_DIP) * s).round();
+        let key = (
+            card_w_px as i32,
+            self.dpi,
+            self.spec.note_density,
+            self.content_rev,
+        );
+        if self.todo_heights_key == Some(key)
+            && self.todo_row_heights_px.len() == self.visible_todo_slots.len()
+        {
+            return;
+        }
+
+        let density = self.spec.note_density;
+        let nm = NoteDensityMetrics::for_density(density, s);
+        let note_fmt = self.ensure_note_format(s).ok();
+
+        let measure_pass = |reserve_sb: bool| -> Vec<f32> {
+            let text_w = todo_text_column_width_px(card_w_px, reserve_sb, density, s);
+            let min_h = nm.min_row_height();
+            let mut heights = Vec::with_capacity(self.visible_todo_slots.len());
+            for &slot in &self.visible_todo_slots {
+                let txt = self.todo_slot_display_text(slot);
+                let h = if let Some(ref fmt) = note_fmt {
+                    measure_wrapped_note_row_height(&self.dwrite_factory, fmt, txt, text_w, &nm)
+                } else {
+                    estimate_todo_row_height_px(txt, text_w, density, s)
+                };
+                heights.push(h.max(min_h));
+            }
+            heights
+        };
+
+        let mut heights = measure_pass(false);
+        let content_top = if self.spec.auto_hide_header {
+            6.0 * s
+        } else {
+            BOX_HEADER_H_DIP * s + 4.0 * s
+        };
+        let full_view_h = (card_h_px - (nm.add_bar_h + 6.0 * s + 5.0 * s) - content_top).max(1.0);
+        let total_h: f32 = heights.iter().sum::<f32>()
+            + (heights.len().saturating_sub(1) as f32) * nm.row_gap;
+        if total_h > full_view_h + 0.5 {
+            heights = measure_pass(true);
+        }
+
+        self.todo_row_heights_px = heights;
+        self.todo_heights_key = Some(key);
+    }
+
+    pub(super) fn measure_todo_row_heights_dip_at_width(&mut self, width_dip: f32) -> Vec<f32> {
+        let s = (self.dpi.max(96) as f32) / 96.0;
+        let card_w_px = (width_dip.max(BOX_MIN_WIDTH_DIP) * s).round();
+        let density = self.spec.note_density;
+        let nm = NoteDensityMetrics::for_density(density, s);
+        let note_fmt = self.ensure_note_format(s).ok();
+        let text_w = todo_text_column_width_px(card_w_px, false, density, s);
+        let min_h = nm.min_row_height();
+        self.visible_todo_slots
+            .iter()
+            .map(|&slot| {
+                let txt = self.todo_slot_display_text(slot);
+                let h_px = if let Some(ref fmt) = note_fmt {
+                    measure_wrapped_note_row_height(&self.dwrite_factory, fmt, txt, text_w, &nm)
+                } else {
+                    estimate_todo_row_height_px(txt, text_w, density, s)
+                };
+                h_px.max(min_h) / s
+            })
+            .collect()
+    }
+
     pub(super) fn current_layout(&self) -> DeskBoxLayout {
+        let is_note = self.is_todo_note();
         DeskBoxLayout::compute(DeskBoxLayoutParams {
             width_dip: self.spec.w_dip,
             height_dip: self.spec.h_dip,
             dpi: self.dpi,
-            item_count: self.items.len(),
+            item_count: if is_note {
+                self.visible_todo_slots.len()
+            } else {
+                self.items.len()
+            },
             view_mode: self.spec.view_mode,
+            is_todo_note: is_note,
+            note_density: self.spec.note_density,
+            todo_row_heights_px: is_note.then_some(self.todo_row_heights_px.as_slice()),
             scroll_y: self.scroll_y,
             can_go_back: self.can_go_back(),
             show_item_remove: self.spec.kind == BoxKind::Collection,
@@ -619,15 +799,27 @@ impl BoxInner {
     }
 
     pub(super) fn max_scroll_px(&self) -> f32 {
-        compute_max_scroll_px(
-            self.spec.w_dip,
-            self.spec.h_dip,
-            self.dpi,
-            self.items.len(),
-            self.spec.view_mode,
-            self.spec.auto_hide_header,
-            self.is_visually_collapsed(),
-        )
+        if self.is_todo_note() {
+            compute_todo_max_scroll_px(
+                self.spec.h_dip,
+                self.dpi,
+                self.visible_todo_slots.len(),
+                Some(self.todo_row_heights_px.as_slice()),
+                self.spec.note_density,
+                self.spec.auto_hide_header,
+                self.is_visually_collapsed(),
+            )
+        } else {
+            compute_max_scroll_px(
+                self.spec.w_dip,
+                self.spec.h_dip,
+                self.dpi,
+                self.items.len(),
+                self.spec.view_mode,
+                self.spec.auto_hide_header,
+                self.is_visually_collapsed(),
+            )
+        }
     }
 
     pub(super) fn set_scroll_target(&mut self, desired_y: f32, animate: bool) {
@@ -773,6 +965,51 @@ fn create_grid_label_format(
             let _ = fmt.SetTrimming(&trimming, Some(&ellipsis));
         }
         Ok(fmt)
+    }
+}
+
+fn create_note_text_format(
+    factory: &IDWriteFactory,
+    size_px: f32,
+) -> windows::core::Result<IDWriteTextFormat> {
+    unsafe {
+        let fmt = factory.CreateTextFormat(
+            w!("Segoe UI Variable Text"),
+            None,
+            DWRITE_FONT_WEIGHT_NORMAL,
+            windows::Win32::Graphics::DirectWrite::DWRITE_FONT_STYLE_NORMAL,
+            windows::Win32::Graphics::DirectWrite::DWRITE_FONT_STRETCH_NORMAL,
+            size_px.max(10.0),
+            w!("zh-CN"),
+        )?;
+        let _ = fmt.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+        let _ = fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+        let _ = fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+        Ok(fmt)
+    }
+}
+
+fn measure_wrapped_note_row_height(
+    factory: &IDWriteFactory,
+    fmt: &IDWriteTextFormat,
+    text: &str,
+    max_w_px: f32,
+    nm: &NoteDensityMetrics,
+) -> f32 {
+    let min_h = nm.min_row_height();
+    let sample = if text.is_empty() { " " } else { text };
+    let wide: Vec<u16> = sample.encode_utf16().collect();
+    unsafe {
+        let Ok(layout) = factory.CreateTextLayout(&wide, fmt, max_w_px.max(20.0), 4096.0) else {
+            return min_h;
+        };
+        let mut metrics = windows::Win32::Graphics::DirectWrite::DWRITE_TEXT_METRICS::default();
+        if layout.GetMetrics(&mut metrics).is_ok() {
+            let text_h = metrics.height.max(nm.line_h);
+            (text_h + nm.row_pad_y * 2.0 + 1.0).ceil().max(min_h)
+        } else {
+            min_h
+        }
     }
 }
 

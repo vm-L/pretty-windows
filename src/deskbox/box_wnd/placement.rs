@@ -7,8 +7,9 @@ use crate::deskbox::config::{BoxKind, BoxViewMode};
 use crate::deskbox::desktop::monitor_info_for_window;
 use crate::deskbox::layout::{
     clamp_box_bounds_to_work_area, compact_list_min_width_for_label_dip, compute_auto_fit_size_dip,
-    estimate_title_width_dip, header_min_width_for_title_dip, BOX_HEADER_H_DIP, BOX_MIN_HEIGHT_DIP,
-    BOX_MIN_WIDTH_DIP,
+    compute_todo_auto_fit_size_dip, estimate_title_width_dip,
+    header_min_width_for_title_and_buttons_dip, BOX_HEADER_H_DIP, BOX_MIN_HEIGHT_DIP,
+    BOX_MIN_WIDTH_DIP, HEADER_ACTION_BTN_COUNT, NOTE_HEADER_ACTION_BTN_COUNT,
 };
 use crate::deskbox::snap::{
     resolve_elastic_auto_fit_resize, BoxRectPx, ChainBoxNode,
@@ -172,18 +173,74 @@ impl BoxInner {
         }
     }
 
-    /// Measures the minimum card width (DIP) required to fit the full header title and all action buttons.
-    pub(super) fn measure_header_min_width_dip(&mut self) -> f32 {
+    /// Measures the logical width (DIP) of the header title text alone.
+    pub(super) fn measure_title_width_dip(&mut self) -> f32 {
         let s = (self.dpi.max(96) as f32) / 96.0;
         let title = self.header_display_title();
-        let title_w_dip = if let Ok((title_fmt, _, _, _, _)) = self.ensure_formats(s) {
+        if let Ok((title_fmt, _, _, _, _)) = self.ensure_formats(s) {
             unsafe { measure_text_width(&self.dwrite_factory, &title, &title_fmt, 24.0 * s) }
                 .map(|px| px / s)
                 .unwrap_or_else(|| estimate_title_width_dip(&title))
         } else {
             estimate_title_width_dip(&title)
+        }
+    }
+
+    /// Measures the minimum card width (DIP) required to fit the full header title and all action buttons.
+    pub(super) fn measure_header_min_width_dip(&mut self) -> f32 {
+        let title_w_dip = self.measure_title_width_dip();
+        let btn_count = if self.spec.kind == BoxKind::TodoNote {
+            NOTE_HEADER_ACTION_BTN_COUNT
+        } else {
+            HEADER_ACTION_BTN_COUNT
         };
-        header_min_width_for_title_dip(title_w_dip, self.can_go_back())
+        header_min_width_for_title_and_buttons_dip(title_w_dip, self.can_go_back(), btn_count)
+    }
+
+    /// Computes target auto-fit `(w_dip, h_dip)` for either a file box or a `TodoNote` box.
+    pub(super) fn compute_box_auto_fit_size_dip(
+        &mut self,
+        work_w_dip: f32,
+        work_h_dip: f32,
+    ) -> (f32, f32) {
+        if self.spec.kind == BoxKind::TodoNote {
+            let title_w_dip = self.measure_title_width_dip();
+            let min_hdr_w = header_min_width_for_title_and_buttons_dip(
+                title_w_dip,
+                false,
+                NOTE_HEADER_ACTION_BTN_COUNT,
+            );
+            let target_w = self
+                .spec
+                .w_dip
+                .max(min_hdr_w)
+                .max(220.0)
+                .ceil()
+                .clamp(BOX_MIN_WIDTH_DIP, work_w_dip.max(BOX_MIN_WIDTH_DIP));
+            let row_heights_dip = self.measure_todo_row_heights_dip_at_width(target_w);
+            compute_todo_auto_fit_size_dip(
+                &row_heights_dip,
+                self.spec.note_density,
+                self.spec.auto_hide_header,
+                target_w,
+                title_w_dip,
+                work_w_dip,
+                work_h_dip,
+            )
+        } else {
+            let min_header_w_dip = self.measure_header_min_width_dip();
+            let preferred_list_w_dip = self.measure_compact_list_width_dip();
+            compute_auto_fit_size_dip(
+                self.items.len(),
+                self.spec.view_mode,
+                self.spec.auto_hide_header,
+                self.spec.w_dip,
+                min_header_w_dip,
+                preferred_list_w_dip,
+                work_w_dip,
+                work_h_dip,
+            )
+        }
     }
 
     /// Measures the preferred card width (DIP) for `CompactList` so item filenames fit cleanly
@@ -296,19 +353,7 @@ impl BoxInner {
         let margin = (6.0 * s).round();
         let work_w_dip = ((mon.work.right - mon.work.left).max(260) as f32 - margin * 2.0) / s;
         let work_h_dip = ((mon.work.bottom - mon.work.top).max(220) as f32 - margin * 2.0) / s;
-        let min_header_w_dip = self.measure_header_min_width_dip();
-        let preferred_list_w_dip = self.measure_compact_list_width_dip();
-
-        let (fit_w, fit_h) = compute_auto_fit_size_dip(
-            self.items.len(),
-            self.spec.view_mode,
-            self.spec.auto_hide_header,
-            self.spec.w_dip,
-            min_header_w_dip,
-            preferred_list_w_dip,
-            work_w_dip,
-            work_h_dip,
-        );
+        let (fit_w, fit_h) = self.compute_box_auto_fit_size_dip(work_w_dip, work_h_dip);
         self.spec.monitor_id = mon.monitor_id.clone();
 
         if self.spec.edge_auto_hide {

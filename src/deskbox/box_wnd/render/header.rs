@@ -115,37 +115,7 @@ impl BoxInner {
         let open_kind = self.open_menu_kind_for_self();
         let stroke = self.round_stroke.as_ref();
 
-        // 1. "+" New box dropdown trigger
-        if layout.new_btn_rect.width() > 1.0 {
-            let new_active =
-                self.hover == Some(HoverTarget::NewButton) || open_kind == Some(BoxMenuKind::NewBox);
-            if new_active {
-                draw_icon_btn_hover(&self.rt, layout.new_btn_rect, s, self.light_glass);
-            }
-            let mut new_col = fg;
-            new_col.a *= if new_active { 0.96 } else { 0.76 };
-            if let Ok(b) = self.rt.CreateSolidColorBrush(&new_col, None) {
-                let cx = (layout.new_btn_rect.left + layout.new_btn_rect.right) * 0.5;
-                let cy = (layout.new_btn_rect.top + layout.new_btn_rect.bottom) * 0.5;
-                let arm = 4.2 * s;
-                self.rt.DrawLine(
-                    D2D_POINT_2F { x: cx - arm, y: cy },
-                    D2D_POINT_2F { x: cx + arm, y: cy },
-                    &b,
-                    1.35 * s,
-                    stroke,
-                );
-                self.rt.DrawLine(
-                    D2D_POINT_2F { x: cx, y: cy - arm },
-                    D2D_POINT_2F { x: cx, y: cy + arm },
-                    &b,
-                    1.35 * s,
-                    stroke,
-                );
-            }
-        }
-
-        // 2. "⇅" Dedicated sort dropdown trigger
+        // 1. "⇅" Dedicated sort dropdown trigger (omitted on TodoNote)
         if layout.sort_btn_rect.width() > 1.0 {
             let sort_active =
                 self.hover == Some(HoverTarget::SortButton) || open_kind == Some(BoxMenuKind::Sort);

@@ -3,14 +3,14 @@
 use super::layout::{
     clamp_box_bounds_to_work_area, resolve_monitor_and_clamp_bounds, MonitorWorkRect,
 };
-use super::DesktopZOrderSnapshot;
+use super::{DesktopDoubleClickDetector, DesktopZOrderSnapshot};
 use crate::system::window_band;
 use std::mem::size_of;
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, AtomicU32, Ordering};
 use windows::core::{w, HSTRING, PCWSTR, PWSTR};
-use windows::Win32::Foundation::{BOOL, HMODULE, HWND, LPARAM, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{BOOL, HMODULE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
 use windows::Win32::Graphics::Gdi::{
     EnumDisplayMonitors, GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow, HDC, HMONITOR,
@@ -20,18 +20,23 @@ use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_ALL};
 use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetAsyncKeyState, GetDoubleClickTime, VK_CONTROL, VK_MENU, VK_SHIFT,
+};
 use windows::Win32::UI::Shell::{
     FileOpenDialog, IFileOpenDialog, IShellItem, SHFileOperationW, ShellExecuteW, FOF_ALLOWUNDO,
     FOF_NOCONFIRMMKDIR, FOS_FORCEFILESYSTEM, FOS_PATHMUSTEXIST, FOS_PICKFOLDERS, FO_COPY, FO_MOVE,
     SHFILEOPSTRUCTW, SIGDN_FILESYSPATH,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    FindWindowExW, FindWindowW, GetAncestor, GetClassNameW, GetForegroundWindow, GetTopWindow,
-    GetWindow, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, IsChild, IsIconic,
-    IsWindowVisible, PostMessageW, ShowWindow, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND,
-    EVENT_SYSTEM_MINIMIZESTART, GA_ROOT, GWL_EXSTYLE, GW_HWNDNEXT, SW_HIDE, SW_SHOW,
-    SW_SHOWNORMAL, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_EX_TRANSPARENT,
+    CallNextHookEx, FindWindowExW, FindWindowW, GetAncestor, GetClassNameW, GetForegroundWindow,
+    GetSystemMetrics, GetTopWindow, GetWindow, GetWindowLongPtrW, GetWindowRect,
+    GetWindowThreadProcessId, IsChild, IsIconic, IsWindowVisible, PostMessageW,
+    SendMessageTimeoutW, SetWindowsHookExW, ShowWindow, UnhookWindowsHookEx, WindowFromPoint,
+    EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART, GA_ROOT,
+    GWL_EXSTYLE, GW_HWNDNEXT, HHOOK, MSLLHOOKSTRUCT, SMTO_ABORTIFHUNG, SM_CXDOUBLECLK,
+    SM_CYDOUBLECLK, SW_HIDE, SW_SHOW, SW_SHOWNORMAL, WH_MOUSE_LL, WINEVENT_OUTOFCONTEXT,
+    WINEVENT_SKIPOWNPROCESS, WM_LBUTTONDOWN, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
 };
 
 /// Work area geometry and stable device name of a Windows monitor.
@@ -547,6 +552,203 @@ impl Drop for DeskBoxZOrderEventHook {
         ZORDER_NOTIFY_PENDING.store(false, Ordering::Release);
         ZORDER_HOOK_HOST.store(0, Ordering::Release);
         ZORDER_HOOK_MSG.store(0, Ordering::Release);
+    }
+}
+
+const LLMHF_INJECTED_FLAG: u32 = 0x0000_0001;
+const LVM_GETSELECTEDCOUNT_MSG: u32 = 0x1032; // LVM_FIRST + 50
+const LVM_GETHOTITEM_MSG: u32 = 0x103D; // LVM_FIRST + 61
+
+static DBLCLK_HOOK_HOST: AtomicIsize = AtomicIsize::new(0);
+static DBLCLK_HOOK_MSG: AtomicU32 = AtomicU32::new(0);
+static DBLCLK_HAS_LAST: AtomicBool = AtomicBool::new(false);
+static DBLCLK_LAST_X: AtomicI32 = AtomicI32::new(0);
+static DBLCLK_LAST_Y: AtomicI32 = AtomicI32::new(0);
+static DBLCLK_LAST_TIME: AtomicU32 = AtomicU32::new(0);
+
+unsafe extern "system" fn desktop_dblclk_mouse_proc(
+    n_code: i32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if n_code >= 0 && (wparam.0 as u32) == WM_LBUTTONDOWN && lparam.0 != 0 {
+        let info = &*(lparam.0 as *const MSLLHOOKSTRUCT);
+        let modifier_down = GetAsyncKeyState(VK_CONTROL.0 as i32) < 0
+            || GetAsyncKeyState(VK_SHIFT.0 as i32) < 0
+            || GetAsyncKeyState(VK_MENU.0 as i32) < 0;
+        if (info.flags & LLMHF_INJECTED_FLAG) == 0 && !modifier_down {
+            let max_ms = GetDoubleClickTime().clamp(150, 1200);
+            let max_dx = (GetSystemMetrics(SM_CXDOUBLECLK) / 2).max(4);
+            let max_dy = (GetSystemMetrics(SM_CYDOUBLECLK) / 2).max(4);
+
+            let mut detector = if DBLCLK_HAS_LAST.load(Ordering::Relaxed) {
+                DesktopDoubleClickDetector::from_last(
+                    DBLCLK_LAST_X.load(Ordering::Relaxed),
+                    DBLCLK_LAST_Y.load(Ordering::Relaxed),
+                    DBLCLK_LAST_TIME.load(Ordering::Relaxed),
+                )
+            } else {
+                DesktopDoubleClickDetector::default()
+            };
+            let triggered =
+                detector.record_click(info.pt.x, info.pt.y, info.time, max_ms, max_dx, max_dy);
+            if let Some((lx, ly, lt)) = detector.last_click() {
+                DBLCLK_LAST_X.store(lx, Ordering::Relaxed);
+                DBLCLK_LAST_Y.store(ly, Ordering::Relaxed);
+                DBLCLK_LAST_TIME.store(lt, Ordering::Relaxed);
+                DBLCLK_HAS_LAST.store(true, Ordering::Relaxed);
+            } else {
+                DBLCLK_HAS_LAST.store(false, Ordering::Relaxed);
+            }
+
+            if triggered {
+                let host_raw = DBLCLK_HOOK_HOST.load(Ordering::Acquire);
+                let msg = DBLCLK_HOOK_MSG.load(Ordering::Acquire);
+                if host_raw != 0 && msg != 0 {
+                    let target = HWND(host_raw as *mut core::ffi::c_void);
+                    let _ = PostMessageW(
+                        target,
+                        msg,
+                        WPARAM(info.pt.x as isize as usize),
+                        LPARAM(info.pt.y as isize),
+                    );
+                }
+            }
+        } else {
+            DBLCLK_HAS_LAST.store(false, Ordering::Relaxed);
+        }
+    }
+    CallNextHookEx(None, n_code, wparam, lparam)
+}
+
+/// Lightweight RAII `WH_MOUSE_LL` hook that detects primary-button double-clicks with zero
+/// overhead on mouse-move events and posts screen coordinates asynchronously to the UI thread.
+#[derive(Default)]
+pub struct DesktopDoubleClickHook {
+    hook: HHOOK,
+}
+
+impl DesktopDoubleClickHook {
+    pub fn set_active(&mut self, active: bool, host_hwnd: HWND, notify_msg: u32) {
+        if active && !host_hwnd.is_invalid() && notify_msg != 0 {
+            DBLCLK_HOOK_HOST.store(host_hwnd.0 as isize, Ordering::Release);
+            DBLCLK_HOOK_MSG.store(notify_msg, Ordering::Release);
+            if !self.hook.is_invalid() {
+                return;
+            }
+            DBLCLK_HAS_LAST.store(false, Ordering::Relaxed);
+            if let Ok(h) = unsafe {
+                SetWindowsHookExW(
+                    WH_MOUSE_LL,
+                    Some(desktop_dblclk_mouse_proc),
+                    HMODULE::default(),
+                    0,
+                )
+            } {
+                self.hook = h;
+            }
+        } else {
+            self.unhook();
+            DBLCLK_HAS_LAST.store(false, Ordering::Relaxed);
+            DBLCLK_HOOK_HOST.store(0, Ordering::Release);
+            DBLCLK_HOOK_MSG.store(0, Ordering::Release);
+        }
+    }
+
+    fn unhook(&mut self) {
+        if !self.hook.is_invalid() {
+            unsafe {
+                let _ = UnhookWindowsHookEx(self.hook);
+            }
+            self.hook = HHOOK::default();
+        }
+    }
+}
+
+impl Drop for DesktopDoubleClickHook {
+    fn drop(&mut self) {
+        self.unhook();
+        DBLCLK_HAS_LAST.store(false, Ordering::Relaxed);
+        DBLCLK_HOOK_HOST.store(0, Ordering::Release);
+        DBLCLK_HOOK_MSG.store(0, Ordering::Release);
+    }
+}
+
+/// Returns `true` when `pt` sits directly over empty Windows desktop background space (not an app
+/// window, not a DeskBox, not the taskbar, and not a visible desktop icon).
+pub fn is_empty_desktop_point(pt: POINT) -> bool {
+    let Some((desktop_host, defview)) = find_desktop_defview_host() else {
+        return false;
+    };
+    unsafe {
+        let hit = WindowFromPoint(pt);
+        if hit.is_invalid() {
+            return false;
+        }
+        let lv = FindWindowExW(defview, None, w!("SysListView32"), None)
+            .ok()
+            .filter(|h| !h.is_invalid());
+
+        let is_desktop_surface = if lv.is_some_and(|h| h == hit)
+            || hit == defview
+            || hit == desktop_host
+        {
+            true
+        } else {
+            // Secondary monitor or Win11 wallpaper WorkerW belonging to explorer.exe.
+            let mut host_pid = 0u32;
+            let mut hit_pid = 0u32;
+            let _ = GetWindowThreadProcessId(desktop_host, Some(&mut host_pid));
+            let _ = GetWindowThreadProcessId(hit, Some(&mut hit_pid));
+            if host_pid != 0 && hit_pid == host_pid && is_desktop_sized_rect(hit) {
+                let mut cls_buf = [0u16; 64];
+                let len = GetClassNameW(hit, &mut cls_buf);
+                len > 0
+                    && (eq_utf16_ascii(&cls_buf[..len as usize], "WorkerW")
+                        || eq_utf16_ascii(&cls_buf[..len as usize], "Progman"))
+            } else {
+                false
+            }
+        };
+
+        if !is_desktop_surface {
+            return false;
+        }
+
+        // When desktop icons are currently visible, verify the user double-clicked empty
+        // wallpaper space rather than a desktop icon (preventing accidental hide on app launch).
+        if let Some(lv_hwnd) = lv {
+            if IsWindowVisible(lv_hwnd).as_bool() {
+                let mut sel_count: usize = 0;
+                let ok_sel = SendMessageTimeoutW(
+                    lv_hwnd,
+                    LVM_GETSELECTEDCOUNT_MSG,
+                    WPARAM(0),
+                    LPARAM(0),
+                    SMTO_ABORTIFHUNG,
+                    50,
+                    Some(&mut sel_count),
+                );
+                if ok_sel.0 == 0 || sel_count > 0 {
+                    return false;
+                }
+                let mut hot_item: usize = usize::MAX;
+                let ok_hot = SendMessageTimeoutW(
+                    lv_hwnd,
+                    LVM_GETHOTITEM_MSG,
+                    WPARAM(0),
+                    LPARAM(0),
+                    SMTO_ABORTIFHUNG,
+                    50,
+                    Some(&mut hot_item),
+                );
+                if ok_hot.0 == 0 || (hot_item as isize) >= 0 {
+                    return false;
+                }
+            }
+        }
+
+        true
     }
 }
 

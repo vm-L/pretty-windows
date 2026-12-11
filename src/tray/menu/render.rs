@@ -537,7 +537,10 @@ impl TrayMenuInner {
                                         DeskBoxTrayAction::ToggleHideDesktopIcons => {
                                             self.deskbox_state.hide_desktop_icons
                                         }
-                                        DeskBoxTrayAction::AutoFitAll
+                                        DeskBoxTrayAction::NewCollection
+                                        | DeskBoxTrayAction::NewFolderPortal
+                                        | DeskBoxTrayAction::NewTodoNote
+                                        | DeskBoxTrayAction::AutoFitAll
                                         | DeskBoxTrayAction::LockAll
                                         | DeskBoxTrayAction::UnlockAll => false,
                                         DeskBoxTrayAction::SetDefaultView(mode) => {
@@ -576,6 +579,9 @@ impl TrayMenuInner {
                                         DeskBoxTrayAction::ToggleHideDesktopIcons => {
                                             "隐藏系统桌面图标"
                                         }
+                                        DeskBoxTrayAction::NewCollection => "新建自由收纳格",
+                                        DeskBoxTrayAction::NewFolderPortal => "新建关联文件夹格",
+                                        DeskBoxTrayAction::NewTodoNote => "新建便签",
                                         DeskBoxTrayAction::AutoFitAll => "自适应尺寸",
                                         DeskBoxTrayAction::LockAll => "锁定全部",
                                         DeskBoxTrayAction::UnlockAll => "解锁全部",
@@ -595,7 +601,7 @@ impl TrayMenuInner {
                                         &title_fmt,
                                         fg,
                                     );
-                                    if idx == 1 || idx == 4 {
+                                    if idx == 1 || idx == 4 || idx == 7 {
                                         draw_divider(&self.rt, rect, s, self.light_glass);
                                     }
                                 }
