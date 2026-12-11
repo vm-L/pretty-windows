@@ -107,15 +107,8 @@ pub struct DesktopDoubleClickDetector {
 
 impl DesktopDoubleClickDetector {
     #[cfg_attr(not(windows), allow(dead_code))]
-    pub const fn from_last(x: i32, y: i32, time_ms: u32) -> Self {
-        Self {
-            last_click: Some((x, y, time_ms)),
-        }
-    }
-
-    #[cfg_attr(not(windows), allow(dead_code))]
-    pub const fn last_click(&self) -> Option<(i32, i32, u32)> {
-        self.last_click
+    pub const fn new() -> Self {
+        Self { last_click: None }
     }
 
     /// Records a primary click at `(x, y)` with millisecond timestamp `time_ms`.

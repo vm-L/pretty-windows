@@ -8,7 +8,9 @@ use crate::system::window_band;
 use std::mem::size_of;
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
+use std::sync::{Arc, Once};
+use std::thread::JoinHandle;
 use windows::core::{w, HSTRING, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{BOOL, HMODULE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
@@ -17,6 +19,8 @@ use windows::Win32::Graphics::Gdi::{
     MONITORINFOEXW, MONITOR_DEFAULTTONEAREST,
 };
 use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_ALL};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::SystemInformation::GetTickCount;
 use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
@@ -29,14 +33,16 @@ use windows::Win32::UI::Shell::{
     SHFILEOPSTRUCTW, SIGDN_FILESYSPATH,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, FindWindowExW, FindWindowW, GetAncestor, GetClassNameW, GetForegroundWindow,
-    GetSystemMetrics, GetTopWindow, GetWindow, GetWindowLongPtrW, GetWindowRect,
-    GetWindowThreadProcessId, IsChild, IsIconic, IsWindowVisible, PostMessageW,
-    SendMessageTimeoutW, SetWindowsHookExW, ShowWindow, UnhookWindowsHookEx, WindowFromPoint,
-    EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART, GA_ROOT,
-    GWL_EXSTYLE, GW_HWNDNEXT, HHOOK, MSLLHOOKSTRUCT, SMTO_ABORTIFHUNG, SM_CXDOUBLECLK,
-    SM_CYDOUBLECLK, SW_HIDE, SW_SHOW, SW_SHOWNORMAL, WH_MOUSE_LL, WINEVENT_OUTOFCONTEXT,
-    WINEVENT_SKIPOWNPROCESS, WM_LBUTTONDOWN, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowExW, FindWindowW,
+    GetAncestor, GetClassNameW, GetCursorPos, GetForegroundWindow, GetMessageW, GetSystemMetrics,
+    GetTopWindow, GetWindow, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, IsChild,
+    IsIconic, IsWindowVisible, PostMessageW, PostQuitMessage, RegisterClassExW,
+    SendMessageTimeoutW, ShowWindow, WindowFromPoint, EVENT_SYSTEM_FOREGROUND,
+    EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART, GA_ROOT, GWL_EXSTYLE, GW_HWNDNEXT,
+    HWND_MESSAGE, MSG, SMTO_ABORTIFHUNG, SM_CXDOUBLECLK, SM_CYDOUBLECLK, SM_SWAPBUTTON, SW_HIDE,
+    SW_SHOW, SW_SHOWNORMAL, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_CLOSE, WM_DESTROY,
+    WM_INPUT, WNDCLASSEXW, WINDOW_EX_STYLE, WINDOW_STYLE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_EX_TRANSPARENT,
 };
 
 /// Work area geometry and stable device name of a Windows monitor.
@@ -555,77 +561,170 @@ impl Drop for DeskBoxZOrderEventHook {
     }
 }
 
-const LLMHF_INJECTED_FLAG: u32 = 0x0000_0001;
 const LVM_GETSELECTEDCOUNT_MSG: u32 = 0x1032; // LVM_FIRST + 50
 const LVM_GETHOTITEM_MSG: u32 = 0x103D; // LVM_FIRST + 61
 
+const HID_USAGE_PAGE_GENERIC: u16 = 0x01;
+const HID_USAGE_GENERIC_MOUSE: u16 = 0x02;
+const RIDEV_REMOVE: u32 = 0x0000_0001;
+const RIDEV_INPUTSINK: u32 = 0x0000_0100;
+const RID_INPUT: u32 = 0x1000_0003;
+const RIM_TYPEMOUSE: u32 = 0;
+const RI_MOUSE_LEFT_BUTTON_DOWN: u16 = 0x0001;
+const RI_MOUSE_RIGHT_BUTTON_DOWN: u16 = 0x0004;
+
+#[repr(C)]
+struct RawInputDevice {
+    usage_page: u16,
+    usage: u16,
+    flags: u32,
+    hwnd_target: HWND,
+}
+
+#[repr(C)]
+struct RawInputHeader {
+    dw_type: u32,
+    dw_size: u32,
+    h_device: isize,
+    w_param: usize,
+}
+
+#[repr(C)]
+struct RawMouse {
+    us_flags: u16,
+    _pad: u16,
+    us_button_flags: u16,
+    us_button_data: u16,
+    ul_raw_buttons: u32,
+    l_last_x: i32,
+    l_last_y: i32,
+    ul_extra_information: u32,
+}
+
+#[repr(C)]
+struct RawInputMouse {
+    header: RawInputHeader,
+    mouse: RawMouse,
+}
+
+const _: () = {
+    assert!(size_of::<RawInputDevice>() == 16);
+    assert!(size_of::<RawInputHeader>() == 24);
+    assert!(size_of::<RawMouse>() == 24);
+    assert!(size_of::<RawInputMouse>() == 48);
+};
+
+#[link(name = "user32")]
+extern "system" {
+    fn RegisterRawInputDevices(
+        p_raw_input_devices: *const RawInputDevice,
+        ui_num_devices: u32,
+        cb_size: u32,
+    ) -> BOOL;
+    fn GetRawInputData(
+        h_raw_input: isize,
+        ui_command: u32,
+        p_data: *mut core::ffi::c_void,
+        pcb_size: *mut u32,
+        cb_size_header: u32,
+    ) -> u32;
+}
+
 static DBLCLK_HOOK_HOST: AtomicIsize = AtomicIsize::new(0);
 static DBLCLK_HOOK_MSG: AtomicU32 = AtomicU32::new(0);
-static DBLCLK_HAS_LAST: AtomicBool = AtomicBool::new(false);
-static DBLCLK_LAST_X: AtomicI32 = AtomicI32::new(0);
-static DBLCLK_LAST_Y: AtomicI32 = AtomicI32::new(0);
-static DBLCLK_LAST_TIME: AtomicU32 = AtomicU32::new(0);
+static RAW_MOUSE_CLASS_ONCE: Once = Once::new();
+const RAW_MOUSE_CLASS_NAME: PCWSTR = w!("PrettyWindowsDeskBoxRawMouseWnd");
 
-unsafe extern "system" fn desktop_dblclk_mouse_proc(
-    n_code: i32,
+thread_local! {
+    static RAW_MOUSE_DETECTOR: std::cell::Cell<DesktopDoubleClickDetector> =
+        const { std::cell::Cell::new(DesktopDoubleClickDetector::new()) };
+}
+
+unsafe extern "system" fn raw_mouse_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    if n_code >= 0 && (wparam.0 as u32) == WM_LBUTTONDOWN && lparam.0 != 0 {
-        let info = &*(lparam.0 as *const MSLLHOOKSTRUCT);
-        let modifier_down = GetAsyncKeyState(VK_CONTROL.0 as i32) < 0
-            || GetAsyncKeyState(VK_SHIFT.0 as i32) < 0
-            || GetAsyncKeyState(VK_MENU.0 as i32) < 0;
-        if (info.flags & LLMHF_INJECTED_FLAG) == 0 && !modifier_down {
-            let max_ms = GetDoubleClickTime().clamp(150, 1200);
-            let max_dx = (GetSystemMetrics(SM_CXDOUBLECLK) / 2).max(4);
-            let max_dy = (GetSystemMetrics(SM_CYDOUBLECLK) / 2).max(4);
-
-            let mut detector = if DBLCLK_HAS_LAST.load(Ordering::Relaxed) {
-                DesktopDoubleClickDetector::from_last(
-                    DBLCLK_LAST_X.load(Ordering::Relaxed),
-                    DBLCLK_LAST_Y.load(Ordering::Relaxed),
-                    DBLCLK_LAST_TIME.load(Ordering::Relaxed),
-                )
-            } else {
-                DesktopDoubleClickDetector::default()
-            };
-            let triggered =
-                detector.record_click(info.pt.x, info.pt.y, info.time, max_ms, max_dx, max_dy);
-            if let Some((lx, ly, lt)) = detector.last_click() {
-                DBLCLK_LAST_X.store(lx, Ordering::Relaxed);
-                DBLCLK_LAST_Y.store(ly, Ordering::Relaxed);
-                DBLCLK_LAST_TIME.store(lt, Ordering::Relaxed);
-                DBLCLK_HAS_LAST.store(true, Ordering::Relaxed);
-            } else {
-                DBLCLK_HAS_LAST.store(false, Ordering::Relaxed);
-            }
-
-            if triggered {
-                let host_raw = DBLCLK_HOOK_HOST.load(Ordering::Acquire);
-                let msg = DBLCLK_HOOK_MSG.load(Ordering::Acquire);
-                if host_raw != 0 && msg != 0 {
-                    let target = HWND(host_raw as *mut core::ffi::c_void);
-                    let _ = PostMessageW(
-                        target,
-                        msg,
-                        WPARAM(info.pt.x as isize as usize),
-                        LPARAM(info.pt.y as isize),
-                    );
+    match msg {
+        WM_INPUT => {
+            let mut raw = std::mem::MaybeUninit::<RawInputMouse>::uninit();
+            let mut cb_size = size_of::<RawInputMouse>() as u32;
+            let copied = GetRawInputData(
+                lparam.0,
+                RID_INPUT,
+                raw.as_mut_ptr().cast(),
+                &mut cb_size,
+                size_of::<RawInputHeader>() as u32,
+            );
+            if copied != u32::MAX && (copied as usize) >= size_of::<RawInputMouse>() {
+                let data = raw.assume_init();
+                let primary_down_flag = if GetSystemMetrics(SM_SWAPBUTTON) != 0 {
+                    RI_MOUSE_RIGHT_BUTTON_DOWN
+                } else {
+                    RI_MOUSE_LEFT_BUTTON_DOWN
+                };
+                if data.header.dw_type == RIM_TYPEMOUSE
+                    && (data.mouse.us_button_flags & primary_down_flag) != 0
+                {
+                    let modifier_down = GetAsyncKeyState(VK_CONTROL.0 as i32) < 0
+                        || GetAsyncKeyState(VK_SHIFT.0 as i32) < 0
+                        || GetAsyncKeyState(VK_MENU.0 as i32) < 0;
+                    if modifier_down {
+                        RAW_MOUSE_DETECTOR.with(|c| c.set(DesktopDoubleClickDetector::new()));
+                    } else {
+                        let mut pt = POINT::default();
+                        if GetCursorPos(&mut pt).is_ok() {
+                            let now_ms = GetTickCount();
+                            let max_ms = GetDoubleClickTime().clamp(150, 1200);
+                            let max_dx = (GetSystemMetrics(SM_CXDOUBLECLK) / 2).max(4);
+                            let max_dy = (GetSystemMetrics(SM_CYDOUBLECLK) / 2).max(4);
+                            let triggered = RAW_MOUSE_DETECTOR.with(|c| {
+                                let mut det = c.get();
+                                let hit =
+                                    det.record_click(pt.x, pt.y, now_ms, max_ms, max_dx, max_dy);
+                                c.set(det);
+                                hit
+                            });
+                            if triggered {
+                                let host_raw = DBLCLK_HOOK_HOST.load(Ordering::Acquire);
+                                let notify_msg = DBLCLK_HOOK_MSG.load(Ordering::Acquire);
+                                if host_raw != 0 && notify_msg != 0 {
+                                    let target = HWND(host_raw as *mut core::ffi::c_void);
+                                    let _ = PostMessageW(
+                                        target,
+                                        notify_msg,
+                                        WPARAM(pt.x as isize as usize),
+                                        LPARAM(pt.y as isize),
+                                    );
+                                }
+                            }
+                        }
+                    }
                 }
             }
-        } else {
-            DBLCLK_HAS_LAST.store(false, Ordering::Relaxed);
+            DefWindowProcW(hwnd, msg, wparam, lparam)
         }
+        WM_CLOSE => {
+            let _ = DestroyWindow(hwnd);
+            LRESULT(0)
+        }
+        WM_DESTROY => {
+            PostQuitMessage(0);
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
     }
-    CallNextHookEx(None, n_code, wparam, lparam)
 }
 
-/// Lightweight RAII `WH_MOUSE_LL` hook that detects primary-button double-clicks with zero
-/// overhead on mouse-move events and posts screen coordinates asynchronously to the UI thread.
+/// Asynchronous off-thread Raw Input (`RIDEV_INPUTSINK`) mouse double-click listener.
+/// Unlike `WH_MOUSE_LL`, Raw Input never blocks the Windows input pipeline or stalls mouse dragging,
+/// and never wakes the main UI thread on mouse-move events.
 #[derive(Default)]
 pub struct DesktopDoubleClickHook {
-    hook: HHOOK,
+    stop: Option<Arc<AtomicBool>>,
+    worker_hwnd: Option<Arc<AtomicIsize>>,
+    thread: Option<JoinHandle<()>>,
 }
 
 impl DesktopDoubleClickHook {
@@ -633,42 +732,126 @@ impl DesktopDoubleClickHook {
         if active && !host_hwnd.is_invalid() && notify_msg != 0 {
             DBLCLK_HOOK_HOST.store(host_hwnd.0 as isize, Ordering::Release);
             DBLCLK_HOOK_MSG.store(notify_msg, Ordering::Release);
-            if !self.hook.is_invalid() {
+            if self.thread.is_some() {
                 return;
             }
-            DBLCLK_HAS_LAST.store(false, Ordering::Relaxed);
-            if let Ok(h) = unsafe {
-                SetWindowsHookExW(
-                    WH_MOUSE_LL,
-                    Some(desktop_dblclk_mouse_proc),
-                    HMODULE::default(),
-                    0,
-                )
-            } {
-                self.hook = h;
+            let stop = Arc::new(AtomicBool::new(false));
+            let worker_hwnd = Arc::new(AtomicIsize::new(0));
+            let stop_c = Arc::clone(&stop);
+            let hwnd_c = Arc::clone(&worker_hwnd);
+
+            let handle = std::thread::Builder::new()
+                .name("DeskBoxRawMouse".into())
+                .spawn(move || unsafe {
+                    let Ok(hinst) = GetModuleHandleW(None) else {
+                        return;
+                    };
+                    RAW_MOUSE_CLASS_ONCE.call_once(|| {
+                        let wc = WNDCLASSEXW {
+                            cbSize: size_of::<WNDCLASSEXW>() as u32,
+                            lpfnWndProc: Some(raw_mouse_wnd_proc),
+                            hInstance: hinst.into(),
+                            lpszClassName: RAW_MOUSE_CLASS_NAME,
+                            ..Default::default()
+                        };
+                        let _ = RegisterClassExW(&wc);
+                    });
+                    let Ok(msg_hwnd) = CreateWindowExW(
+                        WINDOW_EX_STYLE(0),
+                        RAW_MOUSE_CLASS_NAME,
+                        w!(""),
+                        WINDOW_STYLE(0),
+                        0,
+                        0,
+                        0,
+                        0,
+                        HWND_MESSAGE,
+                        None,
+                        hinst,
+                        None,
+                    ) else {
+                        return;
+                    };
+                    hwnd_c.store(msg_hwnd.0 as isize, Ordering::SeqCst);
+                    if stop_c.load(Ordering::SeqCst) {
+                        hwnd_c.store(0, Ordering::SeqCst);
+                        let _ = DestroyWindow(msg_hwnd);
+                        return;
+                    }
+
+                    let rid = RawInputDevice {
+                        usage_page: HID_USAGE_PAGE_GENERIC,
+                        usage: HID_USAGE_GENERIC_MOUSE,
+                        flags: RIDEV_INPUTSINK,
+                        hwnd_target: msg_hwnd,
+                    };
+                    let registered = RegisterRawInputDevices(
+                        &rid,
+                        1,
+                        size_of::<RawInputDevice>() as u32,
+                    )
+                    .as_bool();
+                    if registered {
+                        let mut msg = MSG::default();
+                        while !stop_c.load(Ordering::Acquire)
+                            && GetMessageW(&mut msg, None, 0, 0).0 > 0
+                        {
+                            DispatchMessageW(&msg);
+                        }
+                        let rid_unreg = RawInputDevice {
+                            usage_page: HID_USAGE_PAGE_GENERIC,
+                            usage: HID_USAGE_GENERIC_MOUSE,
+                            flags: RIDEV_REMOVE,
+                            hwnd_target: HWND::default(),
+                        };
+                        let _ = RegisterRawInputDevices(
+                            &rid_unreg,
+                            1,
+                            size_of::<RawInputDevice>() as u32,
+                        );
+                    }
+                    hwnd_c.store(0, Ordering::Release);
+                    let _ = DestroyWindow(msg_hwnd);
+                });
+
+            if let Ok(join) = handle {
+                self.stop = Some(stop);
+                self.worker_hwnd = Some(worker_hwnd);
+                self.thread = Some(join);
             }
         } else {
-            self.unhook();
-            DBLCLK_HAS_LAST.store(false, Ordering::Relaxed);
+            self.stop_worker();
             DBLCLK_HOOK_HOST.store(0, Ordering::Release);
             DBLCLK_HOOK_MSG.store(0, Ordering::Release);
         }
     }
 
-    fn unhook(&mut self) {
-        if !self.hook.is_invalid() {
-            unsafe {
-                let _ = UnhookWindowsHookEx(self.hook);
+    fn stop_worker(&mut self) {
+        if let Some(stop) = self.stop.take() {
+            stop.store(true, Ordering::SeqCst);
+        }
+        if let Some(worker_hwnd) = self.worker_hwnd.take() {
+            let raw = worker_hwnd.load(Ordering::SeqCst);
+            if raw != 0 {
+                unsafe {
+                    let _ = PostMessageW(
+                        HWND(raw as *mut core::ffi::c_void),
+                        WM_CLOSE,
+                        WPARAM(0),
+                        LPARAM(0),
+                    );
+                }
             }
-            self.hook = HHOOK::default();
+        }
+        if let Some(join) = self.thread.take() {
+            let _ = join.join();
         }
     }
 }
 
 impl Drop for DesktopDoubleClickHook {
     fn drop(&mut self) {
-        self.unhook();
-        DBLCLK_HAS_LAST.store(false, Ordering::Relaxed);
+        self.stop_worker();
         DBLCLK_HOOK_HOST.store(0, Ordering::Release);
         DBLCLK_HOOK_MSG.store(0, Ordering::Release);
     }
