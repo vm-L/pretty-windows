@@ -33,7 +33,8 @@ mod win {
     };
     use crate::monitorbar::MonitorBarInstance;
     use crate::system::{
-        clear_overflow_notify_pending, is_autostart_enabled, is_light_taskbar,
+        allow_window_message_uipi, clear_overflow_notify_pending, is_autostart_enabled,
+        is_elevated_autostart_task_enabled, is_light_taskbar, is_process_elevated,
         set_autostart_enabled_mode, system_accent_color, OverflowEventHook,
     };
     use crate::taskbar::{TaskbarController, TaskbarStyle};
@@ -93,6 +94,7 @@ mod win {
         dwrite_factory: IDWriteFactory,
         tray_icon: HICON,
         tray_icon_owned: bool,
+        tray_icon_registered: bool,
         light_taskbar: bool,
         accent: Rgb,
         dpi: u32,
@@ -192,7 +194,25 @@ mod win {
                     dwrite_factory.clone(),
                 );
                 let (tray_icon, tray_icon_owned) = load_app_icon(tray_icon_size_for_dpi(dpi), false);
-                let _ = register_tray_icon(hwnd, tray_icon);
+                let tray_icon_registered = register_tray_icon(hwnd, tray_icon);
+                // If running elevated (even without FileSearcher) and autostart is currently stuck
+                // on HKCU Run, upgrade it to the UAC-free elevated scheduled task off the UI thread.
+                if !file_searcher.is_config_enabled()
+                    && is_process_elevated()
+                    && is_autostart_enabled()
+                    && !is_elevated_autostart_task_enabled()
+                {
+                    let host_raw = hwnd.0 as isize;
+                    std::thread::spawn(move || {
+                        let _ = set_autostart_enabled_mode(true, true);
+                        let _ = PostMessageW(
+                            HWND(host_raw as *mut _),
+                            WM_APP_TRAY_SYNC_MENU,
+                            WPARAM(0),
+                            LPARAM(0),
+                        );
+                    });
+                }
                 taskbar.set_overlay_notify_target(hwnd, WM_APP_TRAY_OVERFLOW_CHANGED);
                 let mut overflow_hook = OverflowEventHook::new(hwnd, WM_APP_TRAY_OVERFLOW_CHANGED);
                 overflow_hook.refresh_for_explorer_pid(taskbar.explorer_pid());
@@ -209,6 +229,7 @@ mod win {
                     dwrite_factory,
                     tray_icon,
                     tray_icon_owned,
+                    tray_icon_registered,
                     light_taskbar,
                     accent,
                     dpi,
@@ -233,7 +254,9 @@ mod win {
         }
 
         fn sync_taskbar_timer(&mut self) {
-            let need_timer = self.taskbar.needs_timer() || self.deskbox.needs_timer();
+            let need_timer = !self.tray_icon_registered
+                || self.taskbar.needs_timer()
+                || self.deskbox.needs_timer();
             let need_fast = self.taskbar.needs_fast_tick() || self.deskbox.needs_fast_tick();
             let desired = if !need_timer {
                 0
@@ -365,7 +388,7 @@ mod win {
 
         fn toggle_autostart(&mut self) {
             let next = !is_autostart_enabled();
-            let prefer_elevated = self.file_searcher.is_config_enabled();
+            let prefer_elevated = self.file_searcher.is_config_enabled() || is_process_elevated();
             let host_raw = self.hwnd.0 as isize;
             // Offload `schtasks.exe` execution to a background thread so the tray UI never freezes.
             std::thread::spawn(move || {
@@ -443,7 +466,7 @@ mod win {
         }
 
         fn re_register_tray_icon(&mut self) {
-            let _ = register_tray_icon(self.hwnd, self.tray_icon);
+            self.tray_icon_registered = register_tray_icon(self.hwnd, self.tray_icon);
             self.deskbox.on_taskbar_created();
             let reverted = self.taskbar.on_taskbar_created();
             self.overflow_hook
@@ -503,6 +526,7 @@ mod win {
                 hinst,
                 None,
             )?;
+            allow_window_message_uipi(hwnd, taskbar_created_msg);
 
             let host_state = match TrayHostState::new(hwnd, taskbar_created_msg) {
                 Ok(s) => s,
@@ -780,6 +804,10 @@ mod win {
             WM_TIMER => {
                 if wparam.0 == TIMER_TASKBAR_MAINTAIN_ID {
                     if let Ok(mut state) = rc.try_borrow_mut() {
+                        if !state.tray_icon_registered {
+                            state.tray_icon_registered =
+                                register_tray_icon(state.hwnd, state.tray_icon);
+                        }
                         state.deskbox.tick();
                         let deskbox_animating = state.deskbox.is_animating();
                         if state.taskbar.tick(deskbox_animating) {
@@ -928,11 +956,14 @@ mod win {
     fn register_tray_icon(hwnd: HWND, icon: HICON) -> bool {
         unsafe {
             let mut nid = build_nid(hwnd, icon);
-            let _ = Shell_NotifyIconW(NIM_ADD, &nid);
+            if !Shell_NotifyIconW(NIM_ADD, &nid).as_bool() {
+                return false;
+            }
             nid.Anonymous = NOTIFYICONDATAW_0 {
                 uVersion: NOTIFYICON_VERSION_4,
             };
-            Shell_NotifyIconW(NIM_SETVERSION, &nid).as_bool()
+            let _ = Shell_NotifyIconW(NIM_SETVERSION, &nid);
+            true
         }
     }
 

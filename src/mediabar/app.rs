@@ -34,9 +34,10 @@ use crate::color::{
     derive_background_accent, enforce_ui_accent_deadzone, Rgb, NEUTRAL_BACKDROP_FALLBACK,
 };
 use crate::system::{
-    exclude_from_peek, is_light_taskbar, notify_peer_taskbar_bar_resync, peer_taskbar_bar_span,
-    register_taskbar_bar, set_mediabar_shared_accent, unregister_taskbar_bar,
-    update_taskbar_bar_bounds, BarCollisionMode, TaskbarBarSlot,
+    allow_window_message_uipi, exclude_from_peek, is_light_taskbar,
+    notify_peer_taskbar_bar_resync, peer_taskbar_bar_span, register_taskbar_bar,
+    set_mediabar_shared_accent, unregister_taskbar_bar, update_taskbar_bar_bounds,
+    BarCollisionMode, TaskbarBarSlot,
 };
 use crate::ui::glass::sample_screen_region_rgb;
 use crate::ui::POPUP_REOPEN_DEBOUNCE_MS;
@@ -1146,6 +1147,7 @@ impl MediaBarInstance {
             )?;
             let mut hwnd_guard = InitHwndGuard(Some(hwnd));
             exclude_from_peek(hwnd);
+            allow_window_message_uipi(hwnd, taskbar_created_msg);
 
             let app = Rc::new(RefCell::new(AppState::new(
                 hwnd,

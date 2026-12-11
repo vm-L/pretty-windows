@@ -426,6 +426,88 @@ pub fn atomic_write_string(path: &std::path::Path, content: &str) -> std::io::Re
     Ok(())
 }
 
+/// Escapes XML special characters for Task Scheduler XML element content.
+fn escape_xml_text(raw: &str) -> String {
+    raw.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
+}
+
+/// Builds a Windows Task Scheduler 1.2 XML definition for UAC-free highest-privilege logon autostart.
+/// Binds `<UserId>` (SID) on both `<LogonTrigger>` and `<Principal>` as required by `InteractiveToken`,
+/// sets a 2-second logon delay for Explorer readiness, preserves battery/unlimited runtime settings,
+/// and configures `<WorkingDirectory>` to the executable's parent directory.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn build_elevated_autostart_task_xml(
+    exe_path: &str,
+    working_dir: Option<&str>,
+    user_sid: &str,
+) -> String {
+    let escaped_sid = escape_xml_text(user_sid.trim());
+    let trimmed_exe = exe_path.trim().trim_matches('"');
+    let escaped_exe = escape_xml_text(trimmed_exe);
+    let command_elem = if trimmed_exe.chars().any(char::is_whitespace) {
+        format!("&quot;{escaped_exe}&quot;")
+    } else {
+        escaped_exe
+    };
+    let working_dir_line = working_dir
+        .map(str::trim)
+        .filter(|d| !d.is_empty())
+        .map(|d| format!("\n      <WorkingDirectory>{}</WorkingDirectory>", escape_xml_text(d)))
+        .unwrap_or_default();
+
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <RegistrationInfo>
+    <Description>Pretty Windows elevated autostart</Description>
+  </RegistrationInfo>
+  <Triggers>
+    <LogonTrigger>
+      <Enabled>true</Enabled>
+      <UserId>{escaped_sid}</UserId>
+      <Delay>PT2S</Delay>
+    </LogonTrigger>
+  </Triggers>
+  <Principals>
+    <Principal id="Author">
+      <UserId>{escaped_sid}</UserId>
+      <LogonType>InteractiveToken</LogonType>
+      <RunLevel>HighestAvailable</RunLevel>
+    </Principal>
+  </Principals>
+  <Settings>
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <AllowHardTerminate>false</AllowHardTerminate>
+    <StartWhenAvailable>true</StartWhenAvailable>
+    <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>
+    <IdleSettings>
+      <StopOnIdleEnd>false</StopOnIdleEnd>
+      <RestartOnIdle>false</RestartOnIdle>
+    </IdleSettings>
+    <AllowStartOnDemand>true</AllowStartOnDemand>
+    <Enabled>true</Enabled>
+    <Hidden>false</Hidden>
+    <RunOnlyIfIdle>false</RunOnlyIfIdle>
+    <WakeToRun>false</WakeToRun>
+    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
+    <Priority>7</Priority>
+  </Settings>
+  <Actions Context="Author">
+    <Exec>
+      <Command>{command_elem}</Command>{working_dir_line}
+    </Exec>
+  </Actions>
+</Task>
+"#
+    )
+}
+
 /// Checks whether a HKCU Run registry string value points to `exe_path`.
 #[cfg_attr(not(windows), allow(dead_code))]
 pub fn autostart_value_matches_exe(reg_val: &str, exe_path: &str) -> bool {
@@ -942,6 +1024,38 @@ mod tests {
             r#"D:\Tools\PrettyWindows.exe"#
         ));
         assert!(!autostart_value_matches_exe("", r#"D:\Tools\PrettyWindows.exe"#));
+    }
+
+    #[test]
+    fn elevated_autostart_xml_includes_user_sid_delay_and_working_dir() {
+        let xml = build_elevated_autostart_task_xml(
+            r"D:\MyTools\PrettyWindows\PrettyWindows.exe",
+            Some(r"D:\MyTools\PrettyWindows"),
+            "S-1-5-21-100-200-300-1001",
+        );
+        assert!(xml.contains("<UserId>S-1-5-21-100-200-300-1001</UserId>"));
+        assert_eq!(
+            xml.matches("<UserId>S-1-5-21-100-200-300-1001</UserId>").count(),
+            2,
+            "UserId must appear in both LogonTrigger and Principal"
+        );
+        assert!(xml.contains("<Delay>PT2S</Delay>"));
+        assert!(xml.contains("<LogonType>InteractiveToken</LogonType>"));
+        assert!(xml.contains("<RunLevel>HighestAvailable</RunLevel>"));
+        assert!(xml.contains("<Command>D:\\MyTools\\PrettyWindows\\PrettyWindows.exe</Command>"));
+        assert!(xml.contains("<WorkingDirectory>D:\\MyTools\\PrettyWindows</WorkingDirectory>"));
+
+        let spaced = build_elevated_autostart_task_xml(
+            r"C:\Program Files\Pretty & Windows\PrettyWindows.exe",
+            Some(r"C:\Program Files\Pretty & Windows"),
+            "S-1-5-21-1-2-3-1000",
+        );
+        assert!(spaced.contains(
+            "<Command>&quot;C:\\Program Files\\Pretty &amp; Windows\\PrettyWindows.exe&quot;</Command>"
+        ));
+        assert!(spaced.contains(
+            "<WorkingDirectory>C:\\Program Files\\Pretty &amp; Windows</WorkingDirectory>"
+        ));
     }
 
     #[test]

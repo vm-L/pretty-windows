@@ -21,9 +21,10 @@ use super::{
 };
 use crate::color::{Rgb, NEUTRAL_BACKDROP_FALLBACK};
 use crate::system::{
-    exclude_from_peek, is_light_taskbar, notify_peer_taskbar_bar_resync, peer_taskbar_bar_span,
-    register_taskbar_bar, resolve_unified_accent, unregister_taskbar_bar,
-    update_taskbar_bar_bounds, BarCollisionMode, TaskbarBarSlot,
+    allow_window_message_uipi, exclude_from_peek, is_light_taskbar,
+    notify_peer_taskbar_bar_resync, peer_taskbar_bar_span, register_taskbar_bar,
+    resolve_unified_accent, unregister_taskbar_bar, update_taskbar_bar_bounds, BarCollisionMode,
+    TaskbarBarSlot,
 };
 use crate::ui::POPUP_REOPEN_DEBOUNCE_MS;
 use std::cell::RefCell;
@@ -172,6 +173,7 @@ impl MonitorBarInstance {
             };
 
             let taskbar_created_msg = RegisterWindowMessageW(w!("TaskbarCreated"));
+            allow_window_message_uipi(hwnd, taskbar_created_msg);
 
             let light_taskbar = is_light_taskbar();
             let init_dpi = query_taskbar_state().map(|t| t.dpi).unwrap_or(96);

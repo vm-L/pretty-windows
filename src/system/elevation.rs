@@ -7,11 +7,14 @@ use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 use windows::core::{w, PCWSTR, PWSTR};
-use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ACCESS_DENIED, HANDLE, HWND};
+use windows::Win32::Foundation::{
+    CloseHandle, GetLastError, LocalFree, ERROR_ACCESS_DENIED, HANDLE, HLOCAL, HWND,
+};
+use windows::Win32::Security::Authorization::ConvertSidToStringSidW;
 use windows::Win32::Security::{
     DuplicateTokenEx, GetTokenInformation, SecurityImpersonation, TokenElevation, TokenPrimary,
-    TOKEN_ADJUST_DEFAULT, TOKEN_ADJUST_SESSIONID, TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE,
-    TOKEN_ELEVATION, TOKEN_QUERY,
+    TokenUser, TOKEN_ADJUST_DEFAULT, TOKEN_ADJUST_SESSIONID, TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE,
+    TOKEN_ELEVATION, TOKEN_QUERY, TOKEN_USER,
 };
 use windows::Win32::System::Registry::{
     RegCloseKey, RegOpenKeyExW, HKEY, HKEY_LOCAL_MACHINE, KEY_READ,
@@ -143,6 +146,17 @@ pub fn is_process_elevated() -> bool {
         .is_ok();
         let _ = CloseHandle(token);
         ok && elevation.TokenIsElevated != 0
+    }
+}
+
+/// Allows a specific window message through UIPI when running elevated
+/// (e.g. `TaskbarCreated` broadcast by medium-integrity `explorer.exe`).
+pub fn allow_window_message_uipi(hwnd: HWND, msg: u32) {
+    if !is_process_elevated() || hwnd.0.is_null() || msg == 0 {
+        return;
+    }
+    unsafe {
+        let _ = ChangeWindowMessageFilterEx(hwnd, msg, MSGFLT_ALLOW, None);
     }
 }
 
@@ -356,7 +370,7 @@ fn run_schtasks(args: &str) -> Option<u32> {
         {
             return None;
         }
-        let _ = WaitForSingleObject(pi.hProcess, 5000);
+        let _ = WaitForSingleObject(pi.hProcess, 15_000);
         let mut exit_code = 1u32;
         let _ =
             windows::Win32::System::Threading::GetExitCodeProcess(pi.hProcess, &mut exit_code);
@@ -380,77 +394,95 @@ pub fn is_elevated_autostart_task_enabled() -> bool {
     }
 }
 
+/// Returns the current interactive user's SID string (e.g. `"S-1-5-21-..."`) from the process token.
+fn current_user_sid_string() -> Option<String> {
+    unsafe {
+        let mut token = HANDLE::default();
+        OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).ok()?;
+        let mut needed = 0u32;
+        let _ = GetTokenInformation(token, TokenUser, None, 0, &mut needed);
+        if needed == 0 {
+            let _ = CloseHandle(token);
+            return None;
+        }
+        // Align buffer to `u64` (>= `align_of::<TOKEN_USER>()`) before casting.
+        let mut buf = vec![0u64; (needed as usize).div_ceil(size_of::<u64>())];
+        let ok = GetTokenInformation(
+            token,
+            TokenUser,
+            Some(buf.as_mut_ptr().cast()),
+            (buf.len() * size_of::<u64>()) as u32,
+            &mut needed,
+        )
+        .is_ok();
+        let _ = CloseHandle(token);
+        if !ok {
+            return None;
+        }
+        let user = &*(buf.as_ptr().cast::<TOKEN_USER>());
+        let mut sid_pwstr = PWSTR::null();
+        ConvertSidToStringSidW(user.User.Sid, &mut sid_pwstr).ok()?;
+        let sid_str = sid_pwstr.to_string().ok();
+        let _ = LocalFree(HLOCAL(sid_pwstr.0.cast()));
+        sid_str.filter(|s| !s.is_empty())
+    }
+}
+
 /// Creates/updates the UAC-free highest-privilege logon task (`PrettyWindowsAutostart`) for `exe_path`.
-/// Uses a quoted `<Command>` (CWE-428 safe) and an exclusive unique XML file in `%SystemRoot%\Temp`.
+/// Binds the current user SID on both `<LogonTrigger>` and `<Principal>` (required by `InteractiveToken`),
+/// writes an exclusive UTF-16LE XML file in `%SystemRoot%\Temp`, and falls back to direct `schtasks` flags
+/// if XML import fails.
 pub fn install_elevated_autostart_task(exe_path: &Path) -> bool {
     let exe_str = exe_path.to_string_lossy();
-    let escaped_exe = exe_str
-        .replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;");
-    let xml = format!(
-        r#"<?xml version="1.0" encoding="UTF-16"?>
-<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
-  <Triggers>
-    <LogonTrigger>
-      <Enabled>true</Enabled>
-    </LogonTrigger>
-  </Triggers>
-  <Principals>
-    <Principal id="Author">
-      <LogonType>InteractiveToken</LogonType>
-      <RunLevel>HighestAvailable</RunLevel>
-    </Principal>
-  </Principals>
-  <Settings>
-    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
-    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
-    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
-    <AllowHardTerminate>false</AllowHardTerminate>
-    <StartWhenAvailable>true</StartWhenAvailable>
-    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
-    <AllowStartOnDemand>true</AllowStartOnDemand>
-    <Enabled>true</Enabled>
-  </Settings>
-  <Actions Context="Author">
-    <Exec>
-      <Command>&quot;{escaped_exe}&quot;</Command>
-    </Exec>
-  </Actions>
-</Task>
-"#
-    );
+    let working_dir = exe_path.parent().map(|p| p.to_string_lossy());
 
-    // Write XML exclusively (`create_new`) inside admin-ACL `%SystemRoot%\Temp` to prevent swap races.
-    let temp_dir = windows_dir_path().join("Temp");
-    let pid = std::process::id();
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let xml_path = temp_dir.join(format!("PrettyWindows.autostart.{pid}.{nanos}.xml"));
+    if let Some(user_sid) = current_user_sid_string() {
+        let xml = super::build_elevated_autostart_task_xml(
+            &exe_str,
+            working_dir.as_deref(),
+            &user_sid,
+        );
 
-    // Task Scheduler XML expects UTF-16LE with BOM.
-    let mut bytes = Vec::with_capacity(2 + xml.len() * 2);
-    bytes.extend_from_slice(&[0xFF, 0xFE]);
-    for u in xml.encode_utf16() {
-        bytes.extend_from_slice(&u.to_le_bytes());
-    }
-    let write_ok = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&xml_path)
-        .and_then(|mut f| f.write_all(&bytes))
-        .is_ok();
-    if !write_ok {
-        return false;
+        // Write XML exclusively (`create_new`) inside admin-ACL `%SystemRoot%\Temp` to prevent swap races.
+        let temp_dir = windows_dir_path().join("Temp");
+        let pid = std::process::id();
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let xml_path = temp_dir.join(format!("PrettyWindows.autostart.{pid}.{nanos}.xml"));
+
+        // Task Scheduler XML expects UTF-16LE with BOM.
+        let mut bytes = Vec::with_capacity(2 + xml.len() * 2);
+        bytes.extend_from_slice(&[0xFF, 0xFE]);
+        for u in xml.encode_utf16() {
+            bytes.extend_from_slice(&u.to_le_bytes());
+        }
+        let write_ok = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&xml_path)
+            .and_then(|mut f| f.write_all(&bytes))
+            .is_ok();
+        if write_ok {
+            let xml_arg = quote_windows_arg(&xml_path.to_string_lossy());
+            let res = run_schtasks(&format!(
+                "/Create /TN \"{ELEVATED_TASK_NAME}\" /XML {xml_arg} /F"
+            ));
+            let _ = std::fs::remove_file(&xml_path);
+            if res == Some(0) && is_elevated_autostart_task_enabled() {
+                return true;
+            }
+        }
     }
 
-    let xml_arg = quote_windows_arg(&xml_path.to_string_lossy());
-    let res = run_schtasks(&format!("/Create /TN \"{ELEVATED_TASK_NAME}\" /XML {xml_arg} /F"));
-    let _ = std::fs::remove_file(&xml_path);
-    res == Some(0)
+    // Secondary fallback: direct schtasks CLI registration (ensures highest-privilege logon task
+    // still installs even if XML import is blocked by an unusual host policy).
+    let tr_value = quote_windows_arg(&format!("\"{}\"", exe_str.trim().trim_matches('"')));
+    let fallback = run_schtasks(&format!(
+        "/Create /TN \"{ELEVATED_TASK_NAME}\" /SC ONLOGON /RL HIGHEST /TR {tr_value} /F"
+    ));
+    fallback == Some(0) && is_elevated_autostart_task_enabled()
 }
 
 /// Removes the highest-privilege Task Scheduler autostart task if present.
