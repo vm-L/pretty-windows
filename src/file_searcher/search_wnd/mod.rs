@@ -1859,13 +1859,14 @@ unsafe extern "system" fn search_wnd_proc(
         }
         WM_LBUTTONUP => {
             let (x, y) = lparam_xy(lparam);
-            let _ = ReleaseCapture();
-            let open_idx = {
+            // Take `press_row` / `drag_started` BEFORE `ReleaseCapture()` because `ReleaseCapture`
+            // synchronously dispatches `WM_CAPTURECHANGED`, which clears `st.press_row`.
+            let (had_capture, open_idx) = {
                 if let Ok(mut st) = state_clone.try_borrow_mut() {
                     let pressed = st.press_row.take();
                     let dragged = st.drag_started;
                     st.drag_started = false;
-                    if !dragged {
+                    let open = if !dragged {
                         if let Some((idx, _, _)) = pressed {
                             let active = st.hovered_row.or(st.selected_index);
                             if matches!(st.layout.hit_test(x, y, active), Some(SearchHit::ResultRow(i)) if i == idx)
@@ -1879,11 +1880,15 @@ unsafe extern "system" fn search_wnd_proc(
                         }
                     } else {
                         None
-                    }
+                    };
+                    (pressed.is_some() || dragged, open)
                 } else {
-                    None
+                    (false, None)
                 }
             };
+            if had_capture {
+                let _ = ReleaseCapture();
+            }
             if let Some(idx) = open_idx {
                 execute_open_result(&state_clone, idx);
             } else {
