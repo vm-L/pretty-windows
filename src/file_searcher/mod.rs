@@ -437,9 +437,8 @@ mod controller {
                 wnd.hide();
             }
             self.watcher = None;
-            if let Ok(mut slot) = self.indexer.lock() {
-                *slot = None;
-            }
+            let old_indexer = self.indexer.lock().ok().and_then(|mut slot| slot.take());
+            drop(old_indexer);
             self.active = false;
         }
 

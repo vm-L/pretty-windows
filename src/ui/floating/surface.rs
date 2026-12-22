@@ -48,6 +48,7 @@ pub struct FloatingRenderCtx<'a> {
     pub card_rect: RectF,
     pub content_dy: f32,
     pub content_alpha: f32,
+    pub target_recreated: bool,
 }
 
 /// Reusable 5-layer style-harmonized floating surface managing offscreen DIB, D2D RT,
@@ -359,25 +360,6 @@ impl FloatingSurface {
             card_rect.bottom + dy,
         );
 
-        if recipe.silk_alpha > 0.002 {
-            let flow = shared_liquid_flow_phase();
-            update_silk_bitmap(
-                &self.rt,
-                &mut self.silk_bmp,
-                &mut self.silk_buf,
-                &mut self.last_silk_tick,
-                false,
-                win_w,
-                win_h,
-                animated_card.left,
-                animated_card.bottom,
-                s,
-                flow,
-                &self.halo_colors,
-                self.light_glass,
-            );
-        }
-
         let bind_rect = RECT {
             left: 0,
             top: 0,
@@ -385,8 +367,31 @@ impl FloatingSurface {
             bottom: win_h,
         };
         for attempt in 0..2 {
+            if recipe.silk_alpha > 0.002 {
+                let flow = shared_liquid_flow_phase();
+                update_silk_bitmap(
+                    &self.rt,
+                    &mut self.silk_bmp,
+                    &mut self.silk_buf,
+                    &mut self.last_silk_tick,
+                    false,
+                    win_w,
+                    win_h,
+                    animated_card.left,
+                    animated_card.bottom,
+                    s,
+                    flow,
+                    &self.halo_colors,
+                    self.light_glass,
+                );
+            }
+
             let end_res = unsafe {
-                if self.rt.BindDC(self.surface.dc(), &bind_rect).is_err() {
+                if let Err(err) = self.rt.BindDC(self.surface.dc(), &bind_rect) {
+                    if err.code() == D2DERR_RECREATE_TARGET && attempt == 0 {
+                        self.recreate_target();
+                        continue;
+                    }
                     return;
                 }
                 self.rt.BeginDraw();
@@ -438,6 +443,7 @@ impl FloatingSurface {
                         &mut self.noise_cache,
                     );
 
+                    let target_recreated = self.take_target_recreated();
                     let ctx = FloatingRenderCtx {
                         d2d_factory: &self.d2d_factory,
                         dwrite_factory: &self.dwrite_factory,
@@ -450,6 +456,7 @@ impl FloatingSurface {
                         card_rect: animated_card,
                         content_dy: dy,
                         content_alpha: self.content_alpha(),
+                        target_recreated,
                     };
                     draw_content(&self.rt, &ctx);
 

@@ -50,11 +50,7 @@ use windows::Win32::Graphics::DirectWrite::{
 };
 use windows::Win32::Graphics::Gdi::HFONT;
 use windows::Win32::System::Ole::RevokeDragDrop;
-use windows::Win32::UI::WindowsAndMessaging::{
-    GetWindowLongPtrW, KillTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, GWL_EXSTYLE,
-    HCURSOR, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE,
-    WS_EX_LAYERED, WS_EX_NOREDIRECTIONBITMAP,
-};
+use windows::Win32::UI::WindowsAndMessaging::{KillTimer, ShowWindow, HCURSOR, SW_HIDE};
 
 #[derive(Clone, Debug)]
 pub(super) struct BoxDisplayItem {
@@ -914,41 +910,30 @@ impl BoxInner {
         self.backend.teardown();
 
         if was_gpu {
-            if let Some(ref gpu_rc) = self.gpu {
-                if old_gpu_gen == Some(gpu_rc.borrow().generation()) {
-                    let _ = gpu_rc.borrow_mut().recreate_device();
-                }
-                if let Ok(mut gpu_surf) =
-                    GpuWindowSurface::new(self.hwnd, Rc::clone(gpu_rc), self.win_w, self.win_h)
-                {
-                    let new_rt = gpu_surf.render_target();
-                    if let Ok(layer) = unsafe { new_rt.CreateLayer(None) } {
-                        gpu_surf.notify_bounds_changed(
-                            self.win_x, self.win_y, self.win_w, self.win_h,
-                        );
-                        self.content_layer = layer;
-                        self.rt = new_rt;
-                        self.backend = BoxRenderBackend::Gpu(gpu_surf);
-                        return Ok(());
-                    }
+            let gpu_rc = self
+                .gpu
+                .as_ref()
+                .ok_or_else(|| windows::core::Error::from_win32())?;
+            if old_gpu_gen == Some(gpu_rc.borrow().generation()) {
+                // `GpuContext::recreate_device()` tries hardware D3D11 then WARP automatically,
+                // keeping the existing `WS_EX_NOREDIRECTIONBITMAP` HWND valid without style mutation.
+                gpu_rc.borrow_mut().recreate_device()?;
+            }
+            let mut gpu_surf =
+                GpuWindowSurface::new(self.hwnd, Rc::clone(gpu_rc), self.win_w, self.win_h)?;
+            let new_rt = gpu_surf.render_target();
+            let layer = match unsafe { new_rt.CreateLayer(None) } {
+                Ok(l) => l,
+                Err(e) => {
                     gpu_surf.teardown();
+                    return Err(e);
                 }
-            }
-            // Fall back cleanly from GPU DirectComposition to CPU LayeredSurface if device lost permanently.
-            unsafe {
-                let ex = GetWindowLongPtrW(self.hwnd, GWL_EXSTYLE) as u32;
-                let next_ex = (ex & !WS_EX_NOREDIRECTIONBITMAP.0) | WS_EX_LAYERED.0;
-                SetWindowLongPtrW(self.hwnd, GWL_EXSTYLE, next_ex as isize);
-                let _ = SetWindowPos(
-                    self.hwnd,
-                    None,
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
-                );
-            }
+            };
+            gpu_surf.notify_bounds_changed(self.win_x, self.win_y, self.win_w, self.win_h);
+            self.content_layer = layer;
+            self.rt = new_rt;
+            self.backend = BoxRenderBackend::Gpu(gpu_surf);
+            return Ok(());
         }
 
         let new_dc_rt = create_dc_render_target(&self.d2d_factory)?;

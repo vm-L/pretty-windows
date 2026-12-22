@@ -6,7 +6,7 @@ use super::{
 };
 use super::super::layout::{TrayMenuHover, TrayMenuItem, TraySubmenuKind};
 use crate::system::is_shell_or_flyout_window;
-use crate::ui::glass::vsync_ack;
+use crate::ui::glass::{vsync_ack, vsync_unsubscribe};
 use crate::ui::PopupAnimPhase;
 use std::cell::RefCell;
 use std::mem::size_of;
@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Gdi::ScreenToClient;
 use windows::Win32::UI::Input::KeyboardAndMouse::{TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_ESCAPE};
-use windows::Win32::UI::WindowsAndMessaging::{DefWindowProcW, GetWindowLongPtrW, IsWindowVisible, PostMessageW, SetCursor, SetForegroundWindow, SetWindowLongPtrW, ShowWindow, GWLP_USERDATA, HTTRANSPARENT, SW_HIDE, WA_INACTIVE, WM_ACTIVATE, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCDESTROY, WM_NCHITTEST, WM_SETCURSOR, WM_TIMER};
+use windows::Win32::UI::WindowsAndMessaging::{DefWindowProcW, GetWindowLongPtrW, IsWindowVisible, KillTimer, PostMessageW, SetCursor, SetForegroundWindow, SetWindowLongPtrW, ShowWindow, GWLP_USERDATA, HTTRANSPARENT, SW_HIDE, WA_INACTIVE, WM_ACTIVATE, WM_DESTROY, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCDESTROY, WM_NCHITTEST, WM_SETCURSOR, WM_TIMER};
 
 pub(super) unsafe fn finish_close_tray_menu(hwnd: HWND, rc: &Rc<RefCell<TrayMenuInner>>) {
     unsafe {
@@ -40,7 +40,13 @@ pub(super) unsafe extern "system" fn tray_menu_wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    if msg == WM_DESTROY {
+        vsync_unsubscribe(hwnd, WM_APP_TRAY_MENU_VSYNC);
+        let _ = KillTimer(hwnd, TIMER_MENU_FLOW_ID);
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
+    }
     if msg == WM_NCDESTROY {
+        vsync_unsubscribe(hwnd, WM_APP_TRAY_MENU_VSYNC);
         let raw = SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) as *const RefCell<TrayMenuInner>;
         if !raw.is_null() {
             drop(Rc::from_raw(raw));
@@ -87,7 +93,7 @@ pub(super) unsafe extern "system" fn tray_menu_wnd_proc(
             LRESULT(0)
         }
         WM_KEYDOWN => {
-            if wparam.0 as u16 == VK_ESCAPE.0 {
+            if IsWindowVisible(hwnd).as_bool() && wparam.0 as u16 == VK_ESCAPE.0 {
                 if let Ok(mut state) = rc.try_borrow_mut() {
                     state.begin_close();
                 }
@@ -117,35 +123,50 @@ pub(super) unsafe extern "system" fn tray_menu_wnd_proc(
                 if finished {
                     finish_close_tray_menu(hwnd, &rc);
                 }
+            } else {
+                vsync_unsubscribe(hwnd, WM_APP_TRAY_MENU_VSYNC);
+                if let Ok(mut state) = rc.try_borrow_mut() {
+                    state.vsync_active = false;
+                }
             }
             LRESULT(0)
         }
         WM_TIMER => {
-            if wparam.0 == TIMER_MENU_FLOW_ID && IsWindowVisible(hwnd).as_bool() {
-                let finished = if let Ok(mut state) = rc.try_borrow_mut() {
-                    let now = Instant::now();
-                    let raw_dt = now.duration_since(state.last_flow_tick).as_secs_f32();
-                    state.last_flow_tick = now;
-                    let dt_flow = raw_dt.clamp(0.001, 0.1);
-                    let dt_anim = raw_dt.clamp(0.001, 0.028);
-                    state.flow_phase += f64::from(dt_flow);
-                    if state.advance_animations(dt_anim) {
-                        true
+            if wparam.0 == TIMER_MENU_FLOW_ID {
+                if IsWindowVisible(hwnd).as_bool() {
+                    let finished = if let Ok(mut state) = rc.try_borrow_mut() {
+                        let now = Instant::now();
+                        let raw_dt = now.duration_since(state.last_flow_tick).as_secs_f32();
+                        state.last_flow_tick = now;
+                        let dt_flow = raw_dt.clamp(0.001, 0.1);
+                        let dt_anim = raw_dt.clamp(0.001, 0.028);
+                        state.flow_phase += f64::from(dt_flow);
+                        if state.advance_animations(dt_anim) {
+                            true
+                        } else {
+                            state.sync_timer_rate();
+                            let _ = state.render();
+                            false
+                        }
                     } else {
-                        state.sync_timer_rate();
-                        let _ = state.render();
                         false
+                    };
+                    if finished {
+                        finish_close_tray_menu(hwnd, &rc);
                     }
                 } else {
-                    false
-                };
-                if finished {
-                    finish_close_tray_menu(hwnd, &rc);
+                    let _ = KillTimer(hwnd, TIMER_MENU_FLOW_ID);
+                    if let Ok(mut state) = rc.try_borrow_mut() {
+                        state.timer_interval_ms = 0;
+                    }
                 }
             }
             LRESULT(0)
         }
         WM_MOUSEMOVE => {
+            if !IsWindowVisible(hwnd).as_bool() {
+                return LRESULT(0);
+            }
             if let Ok(mut state) = rc.try_borrow_mut() {
                 if state.anim_phase == PopupAnimPhase::Closing {
                     return LRESULT(0);
@@ -199,6 +220,9 @@ pub(super) unsafe extern "system" fn tray_menu_wnd_proc(
             LRESULT(0)
         }
         WM_LBUTTONDOWN => {
+            if !IsWindowVisible(hwnd).as_bool() {
+                return LRESULT(0);
+            }
             if let Ok(mut state) = rc.try_borrow_mut() {
                 if state.anim_phase == PopupAnimPhase::Closing {
                     return LRESULT(0);
@@ -213,6 +237,9 @@ pub(super) unsafe extern "system" fn tray_menu_wnd_proc(
             LRESULT(0)
         }
         WM_LBUTTONUP => {
+            if !IsWindowVisible(hwnd).as_bool() {
+                return LRESULT(0);
+            }
             let exit_host_hwnd = if let Ok(mut state) = rc.try_borrow_mut() {
                 if state.anim_phase == PopupAnimPhase::Closing {
                     return LRESULT(0);

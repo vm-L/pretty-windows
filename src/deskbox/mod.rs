@@ -278,6 +278,11 @@ mod win {
                     ctrl.create_collection_box("桌面收纳".to_string());
                 } else {
                     ctrl.spawn_all_configured_boxes();
+                    if !ctrl.boxes.is_empty() {
+                        ctrl.sync_specs_from_windows();
+                        ctrl.config
+                            .record_topology_snapshot(&ctrl.active_topology_key);
+                    }
                     ctrl.desktop_icons.set_hidden(ctrl.config.hide_desktop_icons);
                 }
             }
@@ -468,9 +473,19 @@ mod win {
 
         pub fn on_display_change(&mut self) {
             let next_key = current_monitor_topology_key();
+            if !self.config.enabled || self.boxes.is_empty() {
+                if !next_key.is_empty() && next_key != self.active_topology_key {
+                    self.active_topology_key = next_key.clone();
+                    let _ = self.config.apply_topology_snapshot(&next_key);
+                }
+                return;
+            }
             if !next_key.is_empty() && next_key != self.active_topology_key {
-                // Switch topology key BEFORE updating specs so the previous monitor topology's
-                // saved snapshot is preserved untouched when displays are unplugged/reattached.
+                // Flush pending edits into the outgoing topology snapshot BEFORE switching keys
+                // so neither topology overwrites the other on monitor unplug/replug.
+                self.sync_specs_from_windows();
+                self.config
+                    .record_topology_snapshot(&self.active_topology_key);
                 self.active_topology_key = next_key.clone();
                 if self.config.apply_topology_snapshot(&next_key) {
                     let entries = self
@@ -620,6 +635,8 @@ mod win {
                 .set_active(false, self.host_hwnd, WM_APP_DESKBOX_DESKTOP_DBLCLK);
             self.sync_specs_from_windows();
             if self.config.enabled {
+                self.config
+                    .record_topology_snapshot(&self.active_topology_key);
                 let _ = save_config(&self.config_path, &self.config);
             }
             self.box_menu.hide();
@@ -719,6 +736,10 @@ mod win {
             }
             self.boxes.retain(|b| b.box_id() != box_id);
             self.config.boxes.retain(|s| s.id != box_id);
+            for snap in &mut self.config.layout_snapshots {
+                snap.boxes.retain(|e| e.box_id != box_id);
+            }
+            self.config.layout_snapshots.retain(|s| !s.boxes.is_empty());
             if self.config.boxes.is_empty() && self.config.enabled {
                 self.config.enabled = false;
                 self.desktop_icons.restore_now();

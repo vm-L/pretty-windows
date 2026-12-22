@@ -2,16 +2,18 @@
 //! 60/120/144/165/240Hz displays with 0% idle CPU and zero `timeBeginPeriod(1)` power overhead.
 
 use std::sync::{Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, WPARAM};
 use windows::Win32::Graphics::Dwm::DwmFlush;
 use windows::Win32::System::Threading::{CreateEventW, SetEvent, WaitForSingleObject, INFINITE};
 use windows::Win32::UI::WindowsAndMessaging::{IsWindow, PostMessageW};
 
+const VSYNC_PENDING_WATCHDOG: Duration = Duration::from_millis(250);
+
 struct Subscriber {
     hwnd_raw: isize,
     msg: u32,
-    pending: bool,
+    pending_since: Option<Instant>,
 }
 
 struct WakeEvent(HANDLE);
@@ -67,21 +69,45 @@ fn hub() -> Option<&'static VsyncHub> {
 
 fn vsync_worker_loop(hub: &'static VsyncHub) {
     loop {
-        let has_subs = hub.subs.lock().is_ok_and(|g| !g.is_empty());
-        if !has_subs {
+        let (is_empty, has_ready) = if let Ok(mut subs) = hub.subs.lock() {
+            subs.retain(|s| {
+                let h = HWND(s.hwnd_raw as *mut core::ffi::c_void);
+                !h.is_invalid() && unsafe { IsWindow(h).as_bool() }
+            });
+            let empty = subs.is_empty();
+            let ready = subs.iter().any(|s| {
+                s.pending_since
+                    .is_none_or(|t| t.elapsed() >= VSYNC_PENDING_WATCHDOG)
+            });
+            (empty, ready)
+        } else {
+            (true, false)
+        };
+        if is_empty {
             unsafe {
                 let _ = WaitForSingleObject(hub.wake.0, INFINITE);
             }
             continue;
         }
-
-        // Wait cleanly for the next DWM compositor vertical blank interval.
-        let flushed = unsafe { DwmFlush().is_ok() };
-        if !flushed {
-            // During lock screen / display-off / DWM pause, avoid spinning.
-            std::thread::sleep(Duration::from_millis(16));
+        if !has_ready {
+            // Avoid waking on every VBlank while all subscribers are awaiting ack (e.g. modal loop).
+            unsafe {
+                let _ = WaitForSingleObject(hub.wake.0, 50);
+            }
+            continue;
         }
 
+        // Wait cleanly for the next DWM compositor vertical blank interval.
+        // Guard against immediate S_OK returns during lock screen, display-off, or RDP disconnect.
+        let t0 = Instant::now();
+        let flushed = unsafe { DwmFlush().is_ok() };
+        if !flushed {
+            std::thread::sleep(Duration::from_millis(16));
+        } else if t0.elapsed() < Duration::from_millis(2) {
+            std::thread::sleep(Duration::from_millis(12));
+        }
+
+        let now = Instant::now();
         let to_post: Vec<(isize, u32)> = if let Ok(mut subs) = hub.subs.lock() {
             subs.retain(|s| {
                 let h = HWND(s.hwnd_raw as *mut core::ffi::c_void);
@@ -89,8 +115,11 @@ fn vsync_worker_loop(hub: &'static VsyncHub) {
             });
             let mut batch = Vec::new();
             for s in subs.iter_mut() {
-                if !s.pending {
-                    s.pending = true;
+                let ready = s
+                    .pending_since
+                    .is_none_or(|t| now.saturating_duration_since(t) >= VSYNC_PENDING_WATCHDOG);
+                if ready {
+                    s.pending_since = Some(now);
                     batch.push((s.hwnd_raw, s.msg));
                 }
             }
@@ -107,7 +136,7 @@ fn vsync_worker_loop(hub: &'static VsyncHub) {
                         .iter_mut()
                         .find(|s| s.hwnd_raw == hwnd_raw && s.msg == msg)
                     {
-                        s.pending = false;
+                        s.pending_since = None;
                     }
                 }
             }
@@ -116,29 +145,42 @@ fn vsync_worker_loop(hub: &'static VsyncHub) {
 }
 
 /// Subscribes `(hwnd, msg)` to receive coalesced DWM VSync ticks.
-pub fn vsync_subscribe(hwnd: HWND, msg: u32) {
+/// Returns `true` when attached to the VSync pacer, or `false` if initialization failed so
+/// callers can fall back to `SetTimer`.
+pub fn vsync_subscribe(hwnd: HWND, msg: u32) -> bool {
     if hwnd.is_invalid() || msg == 0 {
-        return;
+        return false;
     }
     let Some(h) = hub() else {
-        return;
+        return false;
     };
     let hwnd_raw = hwnd.0 as isize;
     let mut should_wake = false;
     if let Ok(mut subs) = h.subs.lock() {
         let was_empty = subs.is_empty();
-        if !subs.iter().any(|s| s.hwnd_raw == hwnd_raw && s.msg == msg) {
+        if let Some(existing) = subs
+            .iter_mut()
+            .find(|s| s.hwnd_raw == hwnd_raw && s.msg == msg)
+        {
+            if existing.pending_since.is_some() {
+                existing.pending_since = None;
+                should_wake = true;
+            }
+        } else {
             subs.push(Subscriber {
                 hwnd_raw,
                 msg,
-                pending: false,
+                pending_since: None,
             });
             should_wake = was_empty;
         }
+    } else {
+        return false;
     }
     if should_wake {
         h.wake.signal();
     }
+    true
 }
 
 /// Unsubscribes `(hwnd, msg)` from DWM VSync ticks. When all subscribers detach, the pacer sleeps at 0% CPU.
@@ -164,12 +206,18 @@ pub fn vsync_ack(hwnd: HWND, msg: u32) {
         return;
     };
     let hwnd_raw = hwnd.0 as isize;
+    let mut should_wake = false;
     if let Ok(mut subs) = h.subs.lock() {
         if let Some(s) = subs
             .iter_mut()
             .find(|s| s.hwnd_raw == hwnd_raw && s.msg == msg)
         {
-            s.pending = false;
+            if s.pending_since.take().is_some() {
+                should_wake = true;
+            }
         }
+    }
+    if should_wake {
+        h.wake.signal();
     }
 }

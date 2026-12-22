@@ -1,7 +1,7 @@
 use super::d2d_rect;
 use crate::ui::{RectF, PANEL_RADIUS_DIP, STEP_MENISCUS_DIP};
-use windows::Win32::Graphics::Direct2D::Common::{D2D1_BEZIER_SEGMENT, D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_END_CLOSED, D2D_POINT_2F, D2D_SIZE_F};
-use windows::Win32::Graphics::Direct2D::{ID2D1DCRenderTarget, ID2D1Factory1, ID2D1Geometry, ID2D1GeometrySink, ID2D1PathGeometry1, D2D1_ARC_SEGMENT, D2D1_ARC_SIZE_SMALL, D2D1_COMBINE_MODE_UNION, D2D1_ROUNDED_RECT, D2D1_SWEEP_DIRECTION_CLOCKWISE, D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE};
+use windows::Win32::Graphics::Direct2D::Common::{D2D1_BEZIER_SEGMENT, D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_END_CLOSED, D2D1_FILL_MODE_WINDING, D2D_POINT_2F, D2D_SIZE_F};
+use windows::Win32::Graphics::Direct2D::{ID2D1DCRenderTarget, ID2D1Factory1, ID2D1Geometry, ID2D1GeometrySink, ID2D1PathGeometry1, D2D1_ARC_SEGMENT, D2D1_ARC_SIZE_SMALL, D2D1_ROUNDED_RECT, D2D1_SWEEP_DIRECTION_CLOCKWISE, D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE};
 
 #[allow(clippy::too_many_arguments)]
 unsafe fn emit_top_seam_transition(
@@ -588,23 +588,6 @@ pub fn build_unified_menu_geometry(
     }
 }
 
-unsafe fn union_geometries(
-    d2d_factory: &ID2D1Factory1,
-    a: &ID2D1Geometry,
-    b: &ID2D1Geometry,
-) -> Option<ID2D1Geometry> {
-    let out = d2d_factory.CreatePathGeometry().ok()?;
-    let sink = out.Open().ok()?;
-    if a.CombineWithGeometry(b, D2D1_COMBINE_MODE_UNION, None, 0.25, &sink)
-        .is_ok()
-        && sink.Close().is_ok()
-    {
-        Some(out.into())
-    } else {
-        None
-    }
-}
-
 /// Draws 3-pass ambient shadows behind a fused cascading menu silhouette.
 #[allow(clippy::too_many_arguments)]
 pub unsafe fn draw_unified_shadows(
@@ -678,10 +661,11 @@ pub unsafe fn draw_unified_shadows(
         else {
             continue;
         };
-        let mut final_geo: ID2D1Geometry = base_path.into();
+        let base_geo: ID2D1Geometry = base_path.into();
 
-        // Union full 4-sided expanded card rounded rects into the fused seam shadow so exposed
-        // seam-side edges keep uninterrupted ambient blur during submenu bud/expand/collapse.
+        // Fill the fused seam silhouette together with both full 4-sided card rounded rects
+        // using D2D1_FILL_MODE_WINDING (all clockwise) so exposed seam-side edges retain smooth
+        // ambient blur without double-alpha overlap or expensive per-frame CSG booleans.
         if let Some(sr) = sub_rect {
             let sh_primary_full = RectF::new(
                 (primary_rect.left - side_exp).max(0.0),
@@ -697,12 +681,6 @@ pub unsafe fn draw_unified_shadows(
                 radiusX: eff_p,
                 radiusY: eff_p,
             };
-            if let Ok(pri_raw) = d2d_factory.CreateRoundedRectangleGeometry(&pri_rr) {
-                let pri_geo: ID2D1Geometry = pri_raw.into();
-                if let Some(merged) = union_geometries(d2d_factory, &final_geo, &pri_geo) {
-                    final_geo = merged;
-                }
-            }
 
             let sh_sub_full = RectF::new(
                 (sr.left - side_exp).max(0.0),
@@ -718,14 +696,21 @@ pub unsafe fn draw_unified_shadows(
                 radiusX: eff_s,
                 radiusY: eff_s,
             };
-            if let Ok(sub_raw) = d2d_factory.CreateRoundedRectangleGeometry(&sub_rr) {
+
+            if let (Ok(pri_raw), Ok(sub_raw)) = (
+                d2d_factory.CreateRoundedRectangleGeometry(&pri_rr),
+                d2d_factory.CreateRoundedRectangleGeometry(&sub_rr),
+            ) {
+                let pri_geo: ID2D1Geometry = pri_raw.into();
                 let sub_geo: ID2D1Geometry = sub_raw.into();
-                if let Some(merged) = union_geometries(d2d_factory, &final_geo, &sub_geo) {
-                    final_geo = merged;
+                let geos = [Some(base_geo.clone()), Some(pri_geo), Some(sub_geo)];
+                if let Ok(group) = d2d_factory.CreateGeometryGroup(D2D1_FILL_MODE_WINDING, &geos) {
+                    rt.FillGeometry(&group, &sh_brush, None);
+                    continue;
                 }
             }
         }
 
-        rt.FillGeometry(&final_geo, &sh_brush, None);
+        rt.FillGeometry(&base_geo, &sh_brush, None);
     }
 }

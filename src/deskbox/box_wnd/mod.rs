@@ -264,36 +264,48 @@ impl BoxWnd {
                 Some((rt, layer, BoxRenderBackend::Gpu(surf)))
             });
 
-            let (rt, content_layer, backend) = match gpu_init {
-                Some(v) => v,
+            let (box_hwnd, rt, content_layer, backend) = match gpu_init {
+                Some((rt, layer, backend)) => (box_hwnd, rt, layer, backend),
                 None => {
-                    if use_gpu_style {
-                        // Switch window style back to layered when falling back to CPU DIB rendering.
-                        let ex = windows::Win32::UI::WindowsAndMessaging::GetWindowLongPtrW(
-                            box_hwnd,
-                            windows::Win32::UI::WindowsAndMessaging::GWL_EXSTYLE,
-                        ) as u32;
-                        let fallback_ex =
-                            (ex & !WS_EX_NOREDIRECTIONBITMAP.0) | WS_EX_LAYERED.0;
-                        SetWindowLongPtrW(
-                            box_hwnd,
-                            windows::Win32::UI::WindowsAndMessaging::GWL_EXSTYLE,
-                            fallback_ex as isize,
-                        );
-                        let _ = windows::Win32::UI::WindowsAndMessaging::SetWindowPos(
-                            box_hwnd,
+                    let final_hwnd = if use_gpu_style {
+                        // WS_EX_NOREDIRECTIONBITMAP is creation-time immutable; recreate the HWND
+                        // with WS_EX_LAYERED so UpdateLayeredWindow works reliably on CPU fallback.
+                        let _ = DestroyWindow(box_hwnd);
+                        let layered_hwnd = match CreateWindowExW(
+                            WS_EX_LAYERED | WS_EX_TOOLWINDOW,
+                            BOX_CLASS_NAME,
+                            w!("PrettyWindowsDeskBox"),
+                            WS_POPUP,
+                            win_x,
+                            win_y,
+                            win_w,
+                            win_h,
                             None,
-                            0,
-                            0,
-                            0,
-                            0,
-                            windows::Win32::UI::WindowsAndMessaging::SWP_NOMOVE
-                                | windows::Win32::UI::WindowsAndMessaging::SWP_NOSIZE
-                                | windows::Win32::UI::WindowsAndMessaging::SWP_NOZORDER
-                                | windows::Win32::UI::WindowsAndMessaging::SWP_NOACTIVATE
-                                | windows::Win32::UI::WindowsAndMessaging::SWP_FRAMECHANGED,
+                            None,
+                            hinst,
+                            None,
+                        ) {
+                            Ok(h) => h,
+                            Err(e) => {
+                                if let Some(target) = comp_target {
+                                    let _ = target.SetRoot(None::<&Visual>);
+                                    let _ = target.Close();
+                                }
+                                let _ = DestroyWindow(blur_hwnd);
+                                return Err(e);
+                            }
+                        };
+                        exclude_from_peek(layered_hwnd);
+                        let _ = DwmSetWindowAttribute(
+                            layered_hwnd,
+                            DWMWA_WINDOW_CORNER_PREFERENCE,
+                            (&no_round as *const DWM_WINDOW_CORNER_PREFERENCE).cast(),
+                            size_of::<DWM_WINDOW_CORNER_PREFERENCE>() as u32,
                         );
-                    }
+                        layered_hwnd
+                    } else {
+                        box_hwnd
+                    };
                     let cpu_init = (|| -> windows::core::Result<(
                         ID2D1RenderTarget,
                         ID2D1Layer,
@@ -306,9 +318,9 @@ impl BoxWnd {
                         Ok((rt, content_layer, BoxRenderBackend::Cpu { dc_rt, surface }))
                     })();
                     match cpu_init {
-                        Ok(v) => v,
+                        Ok((rt, layer, backend)) => (final_hwnd, rt, layer, backend),
                         Err(e) => {
-                            let _ = DestroyWindow(box_hwnd);
+                            let _ = DestroyWindow(final_hwnd);
                             if let Some(target) = comp_target {
                                 let _ = target.SetRoot(None::<&Visual>);
                                 let _ = target.Close();
@@ -672,6 +684,9 @@ impl BoxWnd {
             st.spec.y_dip = cy;
             st.spec.w_dip = cw;
             st.spec.h_dip = ch;
+            if !mon.monitor_id.is_empty() {
+                st.spec.monitor_id = mon.monitor_id.clone();
+            }
             st.dpi = mon.dpi;
             st.collapse_animating = false;
             st.edge_animating = false;

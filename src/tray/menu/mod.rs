@@ -551,6 +551,7 @@ impl TrayMenu {
 
 impl Drop for TrayMenu {
     fn drop(&mut self) {
+        vsync_unsubscribe(self.hwnd, WM_APP_TRAY_MENU_VSYNC);
         unsafe {
             let _ = KillTimer(self.hwnd, TIMER_MENU_FLOW_ID);
             let raw =
@@ -593,6 +594,7 @@ impl TrayMenuInner {
         self.active_submenu = None;
         self.sub_anim = None;
         self.hover = None;
+        self.tracking_leave = false;
     }
 
     fn submenu_animating(&self) -> bool {
@@ -605,7 +607,7 @@ impl TrayMenuInner {
             PopupAnimPhase::Opening | PopupAnimPhase::Closing
         ) || self.submenu_animating();
 
-        let desired = if want_vsync {
+        let mut desired = if want_vsync {
             0
         } else {
             let recipe = popup_glass_recipe(
@@ -623,16 +625,19 @@ impl TrayMenuInner {
         if want_vsync {
             crate::ui::notify_interactive_anim_frame();
             if !self.vsync_active {
-                self.vsync_active = true;
-                self.last_flow_tick = Instant::now();
-                vsync_subscribe(self.hwnd, WM_APP_TRAY_MENU_VSYNC);
+                if vsync_subscribe(self.hwnd, WM_APP_TRAY_MENU_VSYNC) {
+                    self.vsync_active = true;
+                    self.last_flow_tick = Instant::now();
+                } else {
+                    // Fallback to 16ms timer if VSync hub initialization fails.
+                    desired = POPUP_ANIM_INTERVAL_MS;
+                }
             }
         } else if self.vsync_active {
             self.vsync_active = false;
             vsync_unsubscribe(self.hwnd, WM_APP_TRAY_MENU_VSYNC);
         }
 
-        let _ = POPUP_ANIM_INTERVAL_MS;
         if self.timer_interval_ms != desired {
             unsafe {
                 if desired == 0 {

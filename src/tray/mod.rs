@@ -43,6 +43,9 @@ mod win {
     use std::cell::RefCell;
     use std::mem::size_of;
     use std::path::PathBuf;
+    use std::sync::Mutex;
+
+    static AUTOSTART_LOCK: Mutex<()> = Mutex::new(());
     use std::rc::Rc;
     use std::sync::atomic::{AtomicU32, Ordering};
     use std::time::Instant;
@@ -128,7 +131,8 @@ mod win {
         started_at: Instant,
         click_filter: TrayClickFilter,
         folder_picker_open: bool,
-        session_locked: bool,
+        wts_locked: bool,
+        power_suspended: bool,
         wts_registered: bool,
         cleaned_up: bool,
     }
@@ -223,6 +227,7 @@ mod win {
                 if is_process_elevated() && is_autostart_enabled() {
                     let host_raw = hwnd.0 as isize;
                     std::thread::spawn(move || {
+                        let _guard = AUTOSTART_LOCK.lock().unwrap_or_else(|e| e.into_inner());
                         let _ = set_autostart_enabled_mode(true, true);
                         let _ = PostMessageW(
                             HWND(host_raw as *mut _),
@@ -269,7 +274,8 @@ mod win {
                     started_at: Instant::now(),
                     click_filter: TrayClickFilter::default(),
                     folder_picker_open: false,
-                    session_locked: false,
+                    wts_locked: false,
+                    power_suspended: false,
                     wts_registered,
                     cleaned_up: false,
                 };
@@ -278,10 +284,18 @@ mod win {
             }
         }
 
-        fn on_session_lock_changed(&mut self, locked: bool) {
-            self.session_locked = locked;
+        fn is_session_paused(&self) -> bool {
+            self.wts_locked || self.power_suspended
+        }
+
+        fn apply_session_pause_transition(&mut self, was_paused: bool) {
+            let now_paused = self.is_session_paused();
+            if was_paused == now_paused {
+                return;
+            }
             self.sync_taskbar_timer();
-            if locked {
+            if now_paused {
+                self.menu.hide();
                 self.deskbox.on_session_locked();
                 crate::system::trim_process_working_set();
             } else {
@@ -290,8 +304,20 @@ mod win {
             }
         }
 
+        fn on_wts_lock_changed(&mut self, locked: bool) {
+            let was_paused = self.is_session_paused();
+            self.wts_locked = locked;
+            self.apply_session_pause_transition(was_paused);
+        }
+
+        fn on_power_suspend_changed(&mut self, suspended: bool) {
+            let was_paused = self.is_session_paused();
+            self.power_suspended = suspended;
+            self.apply_session_pause_transition(was_paused);
+        }
+
         fn sync_taskbar_timer(&mut self) {
-            let need_timer = !self.session_locked
+            let need_timer = !self.is_session_paused()
                 && (!self.tray_icon_registered
                     || self.taskbar.needs_timer()
                     || self.deskbox.needs_timer());
@@ -428,8 +454,10 @@ mod win {
             let next = !is_autostart_enabled();
             let prefer_elevated = self.file_searcher.is_config_enabled() || is_process_elevated();
             let host_raw = self.hwnd.0 as isize;
-            // Offload `schtasks.exe` execution to a background thread so the tray UI never freezes.
+            // Serialize autostart mutations off the UI thread so rapid clicks and startup refresh
+            // never race on the scheduled task or HKCU Run key.
             std::thread::spawn(move || {
+                let _guard = AUTOSTART_LOCK.lock().unwrap_or_else(|e| e.into_inner());
                 let _ = set_autostart_enabled_mode(next, prefer_elevated);
                 unsafe {
                     let _ = PostMessageW(
@@ -934,7 +962,7 @@ mod win {
                 if wparam.0 == WTS_SESSION_LOCK || wparam.0 == WTS_SESSION_UNLOCK {
                     let locked = wparam.0 == WTS_SESSION_LOCK;
                     if let Ok(mut state) = rc.try_borrow_mut() {
-                        state.on_session_lock_changed(locked);
+                        state.on_wts_lock_changed(locked);
                     } else {
                         let _ = PostMessageW(hwnd, msg, wparam, lparam);
                     }
@@ -944,11 +972,11 @@ mod win {
             WM_POWERBROADCAST_MSG => {
                 if wparam.0 == PBT_APMSUSPEND {
                     if let Ok(mut state) = rc.try_borrow_mut() {
-                        state.on_session_lock_changed(true);
+                        state.on_power_suspend_changed(true);
                     }
                 } else if wparam.0 == PBT_APMRESUMEAUTOMATIC || wparam.0 == PBT_APMRESUMESUSPEND {
                     if let Ok(mut state) = rc.try_borrow_mut() {
-                        state.on_session_lock_changed(false);
+                        state.on_power_suspend_changed(false);
                     }
                 }
                 LRESULT(1)

@@ -535,17 +535,16 @@ pub(in super::super) unsafe extern "system" fn deskbox_wnd_proc(
         }
         WM_APP_DESKBOX_ICON_READY => {
             if let Ok(mut st) = rc.try_borrow_mut() {
-                let updated = st
-                    .icon_service
-                    .try_borrow_mut()
-                    .is_ok_and(|mut svc| svc.drain_completed());
-                if updated {
-                    st.bump_content_rev();
-                    // While collapse or scroll animation is already ticking at high FPS, skip
-                    // extra coalesced repaints so icon decode bursts never double-render on top.
-                    if !st.scroll_animating && !st.collapse_animating {
-                        let _ = st.render();
-                    }
+                if let Ok(mut svc) = st.icon_service.try_borrow_mut() {
+                    let _ = svc.drain_completed();
+                }
+                // Always invalidate & repaint because a sibling BoxWnd may have already drained
+                // the shared `result_rx` channel for icons requested by this window.
+                st.bump_content_rev();
+                // While collapse or scroll animation is already ticking at high FPS, skip
+                // extra coalesced repaints so icon decode bursts never double-render on top.
+                if !st.scroll_animating && !st.collapse_animating {
+                    let _ = st.render();
                 }
             }
             LRESULT(0)
@@ -838,7 +837,10 @@ pub(in super::super) unsafe extern "system" fn deskbox_wnd_proc(
                             mon.work.bottom,
                             st.dpi,
                         );
-                        let _ = (cx, cy, cw, ch);
+                        st.spec.x_dip = cx;
+                        st.spec.y_dip = cy;
+                        st.spec.w_dip = cw;
+                        st.spec.h_dip = ch;
                         st.win_x = wx;
                         st.win_y = wy;
                         st.win_w = ww;

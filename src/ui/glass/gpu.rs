@@ -16,7 +16,8 @@ use windows::Win32::Graphics::Direct3D::{
     D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1,
 };
 use windows::Win32::Graphics::Direct3D11::{
-    D3D11CreateDevice, ID3D11Device, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION,
+    D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+    D3D11_SDK_VERSION,
 };
 use windows::Win32::Graphics::DirectComposition::{
     DCompositionCreateDevice, IDCompositionDevice, IDCompositionTarget, IDCompositionVisual,
@@ -45,6 +46,7 @@ pub fn is_device_lost_error(err: &windows::core::Error) -> bool {
 
 struct GpuInner {
     d2d_factory: ID2D1Factory1,
+    d3d_context: ID3D11DeviceContext,
     _d3d_device: ID3D11Device,
     dxgi_device: IDXGIDevice,
     dxgi_factory: IDXGIFactory2,
@@ -91,7 +93,8 @@ impl GpuInner {
                 )?;
             }
         }
-        let d3d_device = d3d_opt.ok_or_else(|| windows::core::Error::from_win32())?;
+        let d3d_device = d3d_opt.ok_or_else(windows::core::Error::from_win32)?;
+        let d3d_context: ID3D11DeviceContext = unsafe { d3d_device.GetImmediateContext()? };
         let dxgi_device: IDXGIDevice = d3d_device.cast()?;
         let adapter: IDXGIAdapter = unsafe { dxgi_device.GetAdapter()? };
         let dxgi_factory: IDXGIFactory2 = unsafe { adapter.GetParent()? };
@@ -100,6 +103,7 @@ impl GpuInner {
 
         Ok(Self {
             d2d_factory: d2d_factory.clone(),
+            d3d_context,
             _d3d_device: d3d_device,
             dxgi_device,
             dxgi_factory,
@@ -133,23 +137,33 @@ impl GpuContext {
         Ok(())
     }
 
-    pub fn commit(&self) -> Result<()> {
-        unsafe { self.inner.dcomp_device.Commit() }
+    pub fn flush_d3d(&self) {
+        unsafe {
+            self.inner.d3d_context.Flush();
+        }
     }
+}
+
+/// COM resources owned by a `GpuWindowSurface`, ordered strictly for reverse-dependency drop.
+struct GpuSurfaceResources {
+    target_bmp: Option<ID2D1Bitmap1>,
+    dc: ID2D1DeviceContext,
+    swap_chain: IDXGISwapChain1,
+    visual: IDCompositionVisual,
+    dcomp_target: IDCompositionTarget,
+    /// Owning DirectComposition device so `teardown()` / `present()` always commit the matching
+    /// device even after a sibling window recreates the shared `GpuContext`.
+    dcomp_device: IDCompositionDevice,
 }
 
 /// Per-window DirectComposition + DXGI SwapChain surface rendered purely on the GPU via `ID2D1DeviceContext`.
 /// Window MUST be created with `WS_EX_NOREDIRECTIONBITMAP` (no GDI redirection bitmap allocation).
 pub struct GpuWindowSurface {
     hwnd: HWND,
-    gpu: Rc<RefCell<GpuContext>>,
     device_gen: u64,
-    // Drop target_bmp before dc, visual/swap_chain before dcomp_target.
-    target_bmp: Option<ID2D1Bitmap1>,
-    dc: ID2D1DeviceContext,
-    swap_chain: IDXGISwapChain1,
-    visual: IDCompositionVisual,
-    dcomp_target: IDCompositionTarget,
+    // Declare `resources` BEFORE `gpu` so child COM objects always drop before `GpuContext`.
+    resources: Option<GpuSurfaceResources>,
+    gpu: Rc<RefCell<GpuContext>>,
     width: i32,
     height: i32,
     last_window_bounds: Option<(i32, i32, i32, i32)>,
@@ -164,10 +178,14 @@ impl GpuWindowSurface {
     ) -> Result<Self> {
         let w = init_w.max(1);
         let h = init_h.max(1);
-        let (device_gen, dc, swap_chain, visual, dcomp_target) = {
+        let (device_gen, resources) = {
             let ctx = gpu.borrow();
             let inner = &ctx.inner;
-            let dc = unsafe { inner.d2d_device.CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)? };
+            let dc = unsafe {
+                inner
+                    .d2d_device
+                    .CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)?
+            };
             unsafe {
                 dc.SetDpi(96.0, 96.0);
             }
@@ -199,18 +217,24 @@ impl GpuWindowSurface {
                 dcomp_target.SetRoot(&visual)?;
                 inner.dcomp_device.Commit()?;
             }
-            (inner.generation, dc, swap_chain, visual, dcomp_target)
+            (
+                inner.generation,
+                GpuSurfaceResources {
+                    target_bmp: None,
+                    dc,
+                    swap_chain,
+                    visual,
+                    dcomp_target,
+                    dcomp_device: inner.dcomp_device.clone(),
+                },
+            )
         };
 
         let mut surf = Self {
             hwnd,
-            gpu,
             device_gen,
-            target_bmp: None,
-            dc,
-            swap_chain,
-            visual,
-            dcomp_target,
+            resources: Some(resources),
+            gpu,
             width: w,
             height: h,
             last_window_bounds: None,
@@ -220,7 +244,12 @@ impl GpuWindowSurface {
     }
 
     pub fn render_target(&self) -> ID2D1RenderTarget {
-        self.dc.clone().into()
+        self.resources
+            .as_ref()
+            .expect("GpuWindowSurface::render_target called after teardown")
+            .dc
+            .clone()
+            .into()
     }
 
     pub fn device_gen(&self) -> u64 {
@@ -232,7 +261,10 @@ impl GpuWindowSurface {
     }
 
     fn bind_backbuffer(&mut self) -> Result<()> {
-        let dxgi_surface: IDXGISurface = unsafe { self.swap_chain.GetBuffer(0)? };
+        let Some(ref mut res) = self.resources else {
+            return Err(D2DERR_RECREATE_TARGET.into());
+        };
+        let dxgi_surface: IDXGISurface = unsafe { res.swap_chain.GetBuffer(0)? };
         let props = D2D1_BITMAP_PROPERTIES1 {
             pixelFormat: D2D1_PIXEL_FORMAT {
                 format: DXGI_FORMAT_B8G8R8A8_UNORM,
@@ -243,32 +275,47 @@ impl GpuWindowSurface {
             bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
             colorContext: std::mem::ManuallyDrop::new(None),
         };
-        let bmp = unsafe { self.dc.CreateBitmapFromDxgiSurface(&dxgi_surface, Some(&props))? };
+        let bmp = unsafe { res.dc.CreateBitmapFromDxgiSurface(&dxgi_surface, Some(&props))? };
         unsafe {
-            self.dc.SetTarget(&bmp);
+            res.dc.SetTarget(&bmp);
         }
-        self.target_bmp = Some(bmp);
+        res.target_bmp = Some(bmp);
         Ok(())
     }
 
     pub fn ensure_size(&mut self, width: i32, height: i32) -> Result<()> {
+        if self.device_gen != self.gpu.borrow().generation() {
+            return Err(D2DERR_RECREATE_TARGET.into());
+        }
         let w = width.max(1);
         let h = height.max(1);
-        if w == self.width && h == self.height && self.target_bmp.is_some() {
-            return Ok(());
+        {
+            let Some(ref mut res) = self.resources else {
+                return Err(D2DERR_RECREATE_TARGET.into());
+            };
+            if w == self.width && h == self.height && res.target_bmp.is_some() {
+                return Ok(());
+            }
+            unsafe {
+                res.dc.SetTarget(None);
+            }
+            res.target_bmp = None;
         }
-        unsafe {
-            self.dc.SetTarget(None);
-        }
-        self.target_bmp = None;
-        unsafe {
-            self.swap_chain.ResizeBuffers(
-                2,
-                w as u32,
-                h as u32,
-                DXGI_FORMAT_B8G8R8A8_UNORM,
-                DXGI_SWAP_CHAIN_FLAG(0),
-            )?;
+        // Flush deferred D3D11 RTV/backbuffer releases before ResizeBuffers.
+        self.gpu.borrow().flush_d3d();
+        {
+            let Some(ref mut res) = self.resources else {
+                return Err(D2DERR_RECREATE_TARGET.into());
+            };
+            unsafe {
+                res.swap_chain.ResizeBuffers(
+                    2,
+                    w as u32,
+                    h as u32,
+                    DXGI_FORMAT_B8G8R8A8_UNORM,
+                    DXGI_SWAP_CHAIN_FLAG(0),
+                )?;
+            }
         }
         self.width = w;
         self.height = h;
@@ -278,6 +325,12 @@ impl GpuWindowSurface {
     /// Presents the GPU swap chain and commits DirectComposition; only calls `SetWindowPos`
     /// when window origin or dimensions actually changed.
     pub fn present(&mut self, win_x: i32, win_y: i32) -> Result<()> {
+        if self.device_gen != self.gpu.borrow().generation() {
+            return Err(D2DERR_RECREATE_TARGET.into());
+        }
+        let Some(ref res) = self.resources else {
+            return Err(D2DERR_RECREATE_TARGET.into());
+        };
         let desired = (win_x, win_y, self.width, self.height);
         if self.last_window_bounds != Some(desired) {
             unsafe {
@@ -294,20 +347,24 @@ impl GpuWindowSurface {
             self.last_window_bounds = Some(desired);
         }
         unsafe {
-            self.swap_chain.Present(0, DXGI_PRESENT(0)).ok()?;
+            res.swap_chain.Present(0, DXGI_PRESENT(0)).ok()?;
+            res.dcomp_device.Commit()
         }
-        self.gpu.borrow().commit()
     }
 
-    /// Releases DirectComposition root and DXGI references cleanly prior to `DestroyWindow`.
+    /// Detaches and immediately drops DirectComposition root, target, visual, and DXGI references
+    /// prior to `CreateTargetForHwnd` recovery or `DestroyWindow`. Idempotent.
     pub fn teardown(&mut self) {
-        unsafe {
-            self.dc.SetTarget(None);
-            self.target_bmp = None;
-            let _ = self.visual.SetContent(None);
-            let _ = self.dcomp_target.SetRoot(None);
+        if let Some(mut res) = self.resources.take() {
+            unsafe {
+                res.dc.SetTarget(None);
+                res.target_bmp = None;
+                let _ = res.visual.SetContent(None);
+                let _ = res.dcomp_target.SetRoot(None);
+                let _ = res.dcomp_device.Commit();
+            }
+            // `res` drops here, releasing the HWND's `IDCompositionTarget` slot immediately.
         }
-        let _ = self.gpu.borrow().commit();
     }
 }
 

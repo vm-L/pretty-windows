@@ -19,7 +19,7 @@ use crate::system::{open_containing_folder_deelevated_async, open_path_deelevate
 use crate::ui::floating::layout::{center_in_rect, ScreenRect, FLOATING_CARD_RADIUS_DIP};
 use crate::ui::floating::{monitor_work_and_dpi_at_cursor, FloatingSurface, FloatingTooltip};
 use crate::ui::glass::{vsync_ack, vsync_subscribe, vsync_unsubscribe};
-use crate::ui::{POPUP_FLOW_INTERVAL_MS};
+use crate::ui::{POPUP_ANIM_INTERVAL_MS, POPUP_FLOW_INTERVAL_MS};
 use render::{draw_search_window_content, SearchRenderState};
 use std::cell::RefCell;
 use std::mem::size_of;
@@ -91,15 +91,27 @@ fn sync_anim_timer(
     vsync_active: &mut bool,
 ) {
     if surface.needs_fast_tick() {
-        if *current_ms != 0 {
-            unsafe {
-                let _ = KillTimer(hwnd, TIMER_ANIM);
-            }
-            *current_ms = 0;
+        if *vsync_active {
+            return;
         }
-        if !*vsync_active {
-            vsync_subscribe(hwnd, WM_APP_FS_VSYNC_TICK);
+        if vsync_subscribe(hwnd, WM_APP_FS_VSYNC_TICK) {
+            if *current_ms != 0 {
+                unsafe {
+                    let _ = KillTimer(hwnd, TIMER_ANIM);
+                }
+                *current_ms = 0;
+            }
             *vsync_active = true;
+            return;
+        }
+        if *current_ms != POPUP_ANIM_INTERVAL_MS {
+            unsafe {
+                if *current_ms != 0 {
+                    let _ = KillTimer(hwnd, TIMER_ANIM);
+                }
+                let _ = SetTimer(hwnd, TIMER_ANIM, POPUP_ANIM_INTERVAL_MS, None);
+            }
+            *current_ms = POPUP_ANIM_INTERVAL_MS;
         }
         return;
     }
@@ -128,9 +140,12 @@ fn sync_anim_timer(
 }
 
 fn advance_search_anim(state_clone: &Rc<RefCell<SearchWndState>>) {
-    let mut hide_hwnds: Option<(HWND, Rc<RefCell<Option<FloatingTooltip>>>)> = None;
-    let mut refocus_eh: Option<HWND> = None;
+    let mut hide_hwnds: Option<(HWND, HWND, Rc<RefCell<Option<FloatingTooltip>>>)> = None;
+    let mut refocus_hwnds: Option<(HWND, HWND)> = None;
     if let Ok(mut st) = state_clone.try_borrow_mut() {
+        if !st.visible {
+            return;
+        }
         let hwnd = st.hwnd;
         if st.surface.step_anim() {
             st.visible = false;
@@ -150,8 +165,8 @@ fn advance_search_anim(state_clone: &Rc<RefCell<SearchWndState>>) {
             }
             st.preview_bmp_cache = None;
             st.surface.release_offscreen_caches();
-            hide_hwnds = Some((st.edit_hwnd, Rc::clone(&st.tooltip)));
-        } else if st.visible {
+            hide_hwnds = Some((hwnd, st.edit_hwnd, Rc::clone(&st.tooltip)));
+        } else {
             render_search_wnd(&mut st);
             let mut t = st.timer_ms;
             let mut v = st.vsync_active;
@@ -164,24 +179,20 @@ fn advance_search_anim(state_clone: &Rc<RefCell<SearchWndState>>) {
                     .shown_at
                     .is_some_and(|ts| ts.elapsed() < Duration::from_millis(150))
             {
-                refocus_eh = Some(st.edit_hwnd);
+                refocus_hwnds = Some((hwnd, st.edit_hwnd));
             }
         }
     }
-    if let Some((eh, tt)) = hide_hwnds {
+    if let Some((hwnd, eh, tt)) = hide_hwnds {
         apply_tooltip_action(&tt, TooltipAction::Hide);
         unsafe {
             let _ = ShowWindow(eh, SW_HIDE);
-            if let Ok(st) = state_clone.try_borrow() {
-                let _ = ShowWindow(st.hwnd, SW_HIDE);
-            }
+            let _ = ShowWindow(hwnd, SW_HIDE);
         }
-    } else if let Some(eh) = refocus_eh {
+    } else if let Some((hwnd, eh)) = refocus_hwnds {
         unsafe {
             if GetFocus() != eh {
-                if let Ok(st) = state_clone.try_borrow() {
-                    force_foreground_and_focus(st.hwnd, eh);
-                }
+                force_foreground_and_focus(hwnd, eh);
             }
         }
     }
@@ -603,14 +614,19 @@ impl Drop for SearchWindow {
         };
         let hwnd = st.hwnd;
         let edit_hwnd = st.edit_hwnd;
+        let search_gen = Arc::clone(&st.search_gen);
         let search_stop = Arc::clone(&st.search_stop);
         let search_sig = Arc::clone(&st.search_signal);
         let search_worker = st.search_worker.take();
+        let preview_gen = Arc::clone(&st.preview_gen);
         let preview_stop = Arc::clone(&st.preview_stop);
         let preview_sig = Arc::clone(&st.preview_signal);
         let preview_worker = st.preview_worker.take();
         drop(st);
 
+        // Bump generation counters so any in-flight search/preview scan aborts promptly.
+        search_gen.fetch_add(1, Ordering::AcqRel);
+        preview_gen.fetch_add(1, Ordering::AcqRel);
         search_stop.store(true, Ordering::Release);
         {
             let (lock, cv) = &*search_sig;
@@ -959,11 +975,6 @@ fn render_search_wnd(st: &mut SearchWndState) {
         toast_text: toast_text.as_deref(),
     };
 
-    if st.surface.take_target_recreated() {
-        st.icon_cache.clear_bitmaps();
-        st.preview_bmp_cache = None;
-    }
-
     let icon_cache = &mut st.icon_cache;
     let preview_bmp = &mut st.preview_bmp_cache;
     st.surface.render_card(
@@ -976,6 +987,10 @@ fn render_search_wnd(st: &mut SearchWndState) {
         layout.card_rect,
         FLOATING_CARD_RADIUS_DIP,
         |rt, ctx| unsafe {
+            if ctx.target_recreated {
+                icon_cache.clear_bitmaps();
+                *preview_bmp = None;
+            }
             draw_search_window_content(rt, ctx, &render_state, icon_cache, preview_bmp);
         },
     );
@@ -1658,7 +1673,11 @@ unsafe extern "system" fn search_wnd_proc(
             if let Ok(mut st) = state_clone.try_borrow_mut() {
                 let maybe = st.pending_preview.lock().ok().and_then(|mut g| g.take());
                 if let Some((seq, data)) = maybe {
-                    if seq == st.preview_gen.load(Ordering::Acquire) && st.visible && st.preview_open {
+                    if seq == st.preview_gen.load(Ordering::Acquire)
+                        && st.visible
+                        && !st.surface.is_closing()
+                        && st.preview_open
+                    {
                         st.preview_bmp_cache = None;
                         st.preview_data = Some(data);
                         render_search_wnd(&mut st);

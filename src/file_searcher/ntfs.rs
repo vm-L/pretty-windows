@@ -159,18 +159,34 @@ impl VolumeIndex {
 
     #[inline]
     fn encode_entry_strings(&mut self, name: &str) -> Option<(u32, u16, u32, u16, u32, u16, u32)> {
-        let (name_off, name_len) = arena_push(&mut self.arena, name)?;
+        let saved = self.arena.len();
+        let Some((name_off, name_len)) = arena_push(&mut self.arena, name) else {
+            self.arena.truncate(saved);
+            return None;
+        };
         let lower = name.to_lowercase();
         let (lower_off, lower_len) = if lower == name {
             (name_off, name_len)
         } else {
-            arena_push(&mut self.arena, &lower)?
+            match arena_push(&mut self.arena, &lower) {
+                Some(v) => v,
+                None => {
+                    self.arena.truncate(saved);
+                    return None;
+                }
+            }
         };
         let (initials, letter_mask) = compute_pinyin_index(name);
         let (pinyin_off, pinyin_len) = if initials.is_empty() {
             (0, 0)
         } else {
-            arena_push(&mut self.arena, &initials)?
+            match arena_push(&mut self.arena, &initials) {
+                Some(v) => v,
+                None => {
+                    self.arena.truncate(saved);
+                    return None;
+                }
+            }
         };
         Some((
             name_off,
@@ -254,11 +270,32 @@ impl VolumeIndex {
         self.arena.shrink_to_fit();
     }
 
-    fn upsert_live(&mut self, frn48: u64, node: RawScanNode) {
+    /// Upserts a live USN entry; returns `true` only when index state actually changed.
+    fn upsert_live(&mut self, frn48: u64, node: RawScanNode) -> bool {
+        // NTFS USN `Reason` accumulates flags until handle close; skip identical live records
+        // before appending to the arena so downloads/builds never trigger churn or spurious UI refreshes.
+        if let Some(idx) = self.find_flat_idx(frn48) {
+            let prev = self.flat[idx];
+            if !prev.is_deleted()
+                && prev.parent_frn == node.parent_frn
+                && prev.is_dir() == node.is_dir
+                && self.entry_name(&prev) == node.name
+            {
+                return false;
+            }
+        }
+        let encoded = match self.encode_entry_strings(&node.name) {
+            Some(v) => Some(v),
+            None if self.dead_arena_bytes > 0 => {
+                self.compact_arena();
+                self.encode_entry_strings(&node.name)
+            }
+            None => None,
+        };
         let Some((name_off, name_len, lower_off, lower_len, pinyin_off, pinyin_len, letter_mask)) =
-            self.encode_entry_strings(&node.name)
+            encoded
         else {
-            return;
+            return self.remove_live(frn48);
         };
         if node.is_dir {
             self.dirs.insert(
@@ -294,16 +331,20 @@ impl VolumeIndex {
                     .saturating_add(Self::entry_unique_bytes(&prev));
             }
             self.flat[idx] = fe;
+            true
         } else if let Ok(idx_u32) = u32::try_from(self.flat.len()) {
             self.flat.push(fe);
             self.live_index.insert(frn48, idx_u32);
             self.live_count += 1;
+            true
+        } else {
+            false
         }
-        self.maybe_compact_arena();
     }
 
-    fn remove_live(&mut self, frn48: u64) {
-        self.dirs.remove(&frn48);
+    /// Removes a live entry by tombstoning in place; returns `true` only if an entry existed.
+    fn remove_live(&mut self, frn48: u64) -> bool {
+        let mut changed = self.dirs.remove(&frn48).is_some();
         if let Some(idx) = self.find_flat_idx(frn48) {
             let slot = &mut self.flat[idx];
             if !slot.is_deleted() {
@@ -312,9 +353,10 @@ impl VolumeIndex {
                 self.dead_arena_bytes = self
                     .dead_arena_bytes
                     .saturating_add(Self::entry_unique_bytes(slot));
+                changed = true;
             }
         }
-        self.maybe_compact_arena();
+        changed
     }
 
     fn maybe_compact_arena(&mut self) {
@@ -338,8 +380,10 @@ impl VolumeIndex {
             if entry.is_deleted() {
                 continue;
             }
+            let saved = self.arena.len();
             let name = arena_slice(&old_arena, entry.name_off, entry.name_len);
             let Some((name_off, name_len)) = arena_push(&mut self.arena, name) else {
+                self.arena.truncate(saved);
                 continue;
             };
             let (lower_off, lower_len) = if entry.lower_off == entry.name_off {
@@ -348,7 +392,10 @@ impl VolumeIndex {
                 let lower = arena_slice(&old_arena, entry.lower_off, entry.lower_len);
                 match arena_push(&mut self.arena, lower) {
                     Some(v) => v,
-                    None => continue,
+                    None => {
+                        self.arena.truncate(saved);
+                        continue;
+                    }
                 }
             };
             let (pinyin_off, pinyin_len) = if entry.pinyin_len == 0 {
@@ -357,7 +404,10 @@ impl VolumeIndex {
                 let py = arena_slice(&old_arena, entry.pinyin_off, entry.pinyin_len);
                 match arena_push(&mut self.arena, py) {
                     Some(v) => v,
-                    None => continue,
+                    None => {
+                        self.arena.truncate(saved);
+                        continue;
+                    }
                 }
             };
             entry.name_off = name_off;
@@ -384,6 +434,7 @@ impl VolumeIndex {
         self.live_count = self.flat.len();
         self.flat.shrink_to_fit();
         self.dirs.shrink_to_fit();
+        self.live_index.shrink_to_fit();
         self.arena.shrink_to_fit();
     }
 
@@ -912,9 +963,10 @@ fn run_indexer_loop(
     }
 
     indexing.store(false, Ordering::Release);
-    // Reclaim transient MFT enumeration staging pages right after compaction completes.
-    crate::system::trim_process_working_set();
     notify();
+    // Reclaim transient MFT enumeration staging pages after notifying listeners so active pages
+    // aren't immediately soft-faulted back if a search window is open during initial indexing.
+    crate::system::trim_process_working_set();
 
     // Phase 2: Lightweight continuous USN journal incremental polling (~450ms cadence).
     // Allocate a 64-bit aligned buffer (`Vec<u64>`) per Win32 FSCTL_READ_USN_JOURNAL contract.
@@ -954,6 +1006,7 @@ fn run_indexer_loop(
             cursors.retain(|c| !disable_drives.contains(&c.drive_letter));
         }
 
+        let had_rescans = !rescan_drives.is_empty();
         // If a volume's USN journal wrapped (`ERROR_JOURNAL_ENTRY_DELETED`), rebuild that volume cleanly.
         for drive in rescan_drives {
             if stop.load(Ordering::Acquire) {
@@ -986,6 +1039,9 @@ fn run_indexer_loop(
                 indexed_count.store(total, Ordering::Release);
             }
             notify();
+        }
+        if had_rescans {
+            crate::system::trim_process_working_set();
         }
     }
 }
@@ -1306,13 +1362,17 @@ fn poll_usn_changes(
                     .iter_mut()
                     .find(|v| v.drive_letter == cursor.drive_letter)
                 {
+                    let mut batch_changed = false;
                     for (frn48, node_opt) in ops {
-                        match node_opt {
+                        batch_changed |= match node_opt {
                             Some(node) => vol.upsert_live(frn48, node),
                             None => vol.remove_live(frn48),
-                        }
+                        };
                     }
-                    result = UsnPollResult::Changed;
+                    if batch_changed {
+                        vol.maybe_compact_arena();
+                        result = UsnPollResult::Changed;
+                    }
                 }
             }
         }
@@ -1505,5 +1565,18 @@ mod tests {
             vol.build_entry_full_path(&renamed).as_deref(),
             Some(r"D:\Projects\README.MD")
         );
+
+        // Duplicate live upsert with identical metadata must be a no-op (no arena churn).
+        let arena_after_compact = vol.arena.len();
+        assert!(!vol.upsert_live(
+            200,
+            RawScanNode {
+                parent_frn: 100,
+                name: "README.MD".into(),
+                is_dir: false,
+            },
+        ));
+        assert_eq!(vol.arena.len(), arena_after_compact);
+        assert_eq!(vol.dead_arena_bytes, 0);
     }
 }

@@ -513,7 +513,8 @@ pub fn open_path_deelevated(path: &str) -> bool {
     if launch_with_explorer_token(&explorer, &cmd, SW_SHOWNORMAL.0 as u16) {
         return true;
     }
-    shell_execute_open(path, None, parent_dir.as_deref())
+    // Never silently fall back to elevated ShellExecuteExW when running as Administrator.
+    false
 }
 
 /// Opens Explorer with `path` selected (de-elevated when running as administrator).
@@ -531,9 +532,7 @@ pub fn open_containing_folder_deelevated(path: &str) -> bool {
             return true;
         }
         let cmd = format!("{} {}", quote_windows_arg(&explorer), select_arg);
-        if launch_with_explorer_token(&explorer, &cmd, SW_SHOWNORMAL.0 as u16) {
-            return true;
-        }
+        return launch_with_explorer_token(&explorer, &cmd, SW_SHOWNORMAL.0 as u16);
     }
     shell_execute_open(&explorer, Some(&select_arg), None)
 }
@@ -555,9 +554,7 @@ pub fn launch_notepad_deelevated(file_path: &Path) -> bool {
             return true;
         }
         let cmd = format!("{} {}", quote_windows_arg(&notepad), quoted_path);
-        if launch_with_explorer_token(&notepad, &cmd, SW_SHOWNORMAL.0 as u16) {
-            return true;
-        }
+        return launch_with_explorer_token(&notepad, &cmd, SW_SHOWNORMAL.0 as u16);
     }
     shell_execute_open(&notepad, Some(&quoted_path), None)
 }
@@ -723,7 +720,14 @@ impl Drop for ComMtaGuard {
     }
 }
 
-fn connect_root_task_folder() -> Option<(ComMtaGuard, ITaskFolder)> {
+/// Owns an `ITaskFolder` alongside its `ComMtaGuard` in guaranteed drop order
+/// (`folder` released BEFORE `CoUninitialize()`).
+struct TaskFolderSession {
+    folder: ITaskFolder,
+    _com: ComMtaGuard,
+}
+
+fn connect_root_task_folder() -> Option<TaskFolderSession> {
     let guard = ComMtaGuard::enter()?;
     let folder = unsafe {
         let service: ITaskService =
@@ -732,15 +736,18 @@ fn connect_root_task_folder() -> Option<(ComMtaGuard, ITaskFolder)> {
         service.Connect(&empty, &empty, &empty, &empty).ok()?;
         service.GetFolder(&BSTR::from("\\")).ok()?
     };
-    Some((guard, folder))
+    Some(TaskFolderSession {
+        folder,
+        _com: guard,
+    })
 }
 
 /// Returns `true` when the highest-privilege Task Scheduler autostart task exists and is enabled.
 /// Uses the native `ITaskService` COM API first, falling back to a read-only `TaskCache\Tree`
 /// lookup (treating `ERROR_ACCESS_DENIED` as an existing protected task on non-elevated runs).
 pub fn is_elevated_autostart_task_enabled() -> bool {
-    if let Some((_com, folder)) = connect_root_task_folder() {
-        match unsafe { folder.GetTask(&BSTR::from(ELEVATED_TASK_NAME)) } {
+    if let Some(session) = connect_root_task_folder() {
+        match unsafe { session.folder.GetTask(&BSTR::from(ELEVATED_TASK_NAME)) } {
             Ok(task) => {
                 return unsafe { task.Enabled() }.map(|v| v.as_bool()).unwrap_or(true);
             }
@@ -866,10 +873,10 @@ pub fn install_elevated_autostart_task(exe_path: &Path) -> bool {
         );
 
         // Primary path: register directly via Task Scheduler COM API (`ITaskFolder::RegisterTask`).
-        if let Some((_com, folder)) = connect_root_task_folder() {
+        if let Some(session) = connect_root_task_folder() {
             let empty = VARIANT::default();
             if let Ok(task) = unsafe {
-                folder.RegisterTask(
+                session.folder.RegisterTask(
                     &BSTR::from(ELEVATED_TASK_NAME),
                     &BSTR::from(&xml),
                     TASK_CREATE_OR_UPDATE.0,
@@ -937,8 +944,8 @@ pub fn trim_process_working_set() {
 
 /// Removes the highest-privilege Task Scheduler autostart task if present.
 pub fn remove_elevated_autostart_task() -> bool {
-    if let Some((_com, folder)) = connect_root_task_folder() {
-        match unsafe { folder.DeleteTask(&BSTR::from(ELEVATED_TASK_NAME), 0) } {
+    if let Some(session) = connect_root_task_folder() {
+        match unsafe { session.folder.DeleteTask(&BSTR::from(ELEVATED_TASK_NAME), 0) } {
             Ok(()) => return true,
             Err(err) if (err.code().0 as u32) == HRESULT_FILE_NOT_FOUND => return true,
             Err(_) => {}

@@ -13,7 +13,7 @@ use crate::ui::glass::{
     create_text_format, d2d_color_rgb, d2d_rect, danger_text_color, draw_text_in_rect,
     muted_text_color, primary_text_color, vsync_ack, vsync_subscribe, vsync_unsubscribe,
 };
-use crate::ui::{RectF, POPUP_FLOW_INTERVAL_MS};
+use crate::ui::{RectF, POPUP_ANIM_INTERVAL_MS, POPUP_FLOW_INTERVAL_MS};
 use std::cell::RefCell;
 use std::mem::size_of;
 use std::rc::Rc;
@@ -35,7 +35,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetWindowLongPtrW, IsWindowVisible, KillTimer,
     LoadCursorW, RegisterClassExW, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos,
     ShowWindow, GWLP_USERDATA, HTTRANSPARENT, HWND_TOPMOST, IDC_ARROW, SWP_SHOWWINDOW, SW_HIDE,
-    WA_INACTIVE, WM_ACTIVATE, WM_APP, WM_CHAR, WM_DESTROY, WM_KEYDOWN, WM_LBUTTONDOWN,
+    WA_INACTIVE, WM_ACTIVATE, WM_APP, WM_CHAR, WM_CLOSE, WM_DESTROY, WM_KEYDOWN, WM_LBUTTONDOWN,
     WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCHITTEST, WM_NCDESTROY, WM_SETCURSOR, WM_SYSCHAR,
     WM_SYSKEYDOWN, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
@@ -67,15 +67,28 @@ fn sync_timer(
     vsync_active: &mut bool,
 ) {
     if surface.needs_fast_tick() {
-        if *current_ms != 0 {
-            unsafe {
-                let _ = KillTimer(hwnd, TIMER_ANIM);
-            }
-            *current_ms = 0;
+        if *vsync_active {
+            return;
         }
-        if !*vsync_active {
-            vsync_subscribe(hwnd, WM_APP_DIALOG_VSYNC_TICK);
+        if vsync_subscribe(hwnd, WM_APP_DIALOG_VSYNC_TICK) {
+            if *current_ms != 0 {
+                unsafe {
+                    let _ = KillTimer(hwnd, TIMER_ANIM);
+                }
+                *current_ms = 0;
+            }
             *vsync_active = true;
+            return;
+        }
+        // Fallback to 16ms timer if VSync hub initialization fails.
+        if *current_ms != POPUP_ANIM_INTERVAL_MS {
+            unsafe {
+                if *current_ms != 0 {
+                    let _ = KillTimer(hwnd, TIMER_ANIM);
+                }
+                let _ = SetTimer(hwnd, TIMER_ANIM, POPUP_ANIM_INTERVAL_MS, None);
+            }
+            *current_ms = POPUP_ANIM_INTERVAL_MS;
         }
         return;
     }
@@ -241,8 +254,10 @@ impl ConfirmDialog {
         on_result: impl FnOnce(bool) + 'static,
     ) {
         // Hide any currently visible frame outside RefCell borrow to prevent self-blur ghosting.
-        if let Ok(st) = self.state.try_borrow() {
+        if let Ok(mut st) = self.state.try_borrow_mut() {
             let h = st.hwnd;
+            st.visible = false;
+            st.on_result = None;
             drop(st);
             unsafe {
                 if !h.0.is_null() && IsWindowVisible(h).as_bool() {
@@ -533,18 +548,18 @@ unsafe extern "system" fn confirm_wnd_proc(
         WM_MOUSEMOVE => {
             let (x, y) = lparam_xy(lparam);
             if let Ok(mut st) = state_clone.try_borrow_mut() {
-                if !st.tracking_leave {
-                    let mut tme = TRACKMOUSEEVENT {
-                        cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
-                        dwFlags: TME_LEAVE,
-                        hwndTrack: hwnd,
-                        dwHoverTime: 0,
-                    };
-                    if TrackMouseEvent(&mut tme).is_ok() {
-                        st.tracking_leave = true;
+                if st.visible && !st.surface.is_closing() {
+                    if !st.tracking_leave {
+                        let mut tme = TRACKMOUSEEVENT {
+                            cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                            dwFlags: TME_LEAVE,
+                            hwndTrack: hwnd,
+                            dwHoverTime: 0,
+                        };
+                        if TrackMouseEvent(&mut tme).is_ok() {
+                            st.tracking_leave = true;
+                        }
                     }
-                }
-                if !st.surface.is_closing() {
                     let hc = st.layout.confirm_rect.contains(x, y);
                     let hcan = st.layout.cancel_rect.contains(x, y);
                     let hx = st.layout.close_rect.contains(x, y);
@@ -585,7 +600,7 @@ unsafe extern "system" fn confirm_wnd_proc(
         WM_LBUTTONDOWN => {
             let (x, y) = lparam_xy(lparam);
             if let Ok(mut st) = state_clone.try_borrow_mut() {
-                if !st.surface.is_closing() {
+                if st.visible && !st.surface.is_closing() {
                     st.press_confirm = st.layout.confirm_rect.contains(x, y);
                     st.press_cancel = st.layout.cancel_rect.contains(x, y);
                     st.press_close = st.layout.close_rect.contains(x, y);
@@ -598,19 +613,26 @@ unsafe extern "system" fn confirm_wnd_proc(
             let (x, y) = lparam_xy(lparam);
             let decision = {
                 if let Ok(mut st) = state_clone.try_borrow_mut() {
-                    let hit_confirm = st.press_confirm && st.layout.confirm_rect.contains(x, y);
-                    let hit_cancel = st.press_cancel && st.layout.cancel_rect.contains(x, y);
-                    let hit_close = st.press_close && st.layout.close_rect.contains(x, y);
-                    st.press_confirm = false;
-                    st.press_cancel = false;
-                    st.press_close = false;
-                    if hit_confirm {
-                        Some(true)
-                    } else if hit_cancel || hit_close {
-                        Some(false)
-                    } else {
-                        render_confirm(&mut st);
+                    if !st.visible || st.surface.is_closing() {
+                        st.press_confirm = false;
+                        st.press_cancel = false;
+                        st.press_close = false;
                         None
+                    } else {
+                        let hit_confirm = st.press_confirm && st.layout.confirm_rect.contains(x, y);
+                        let hit_cancel = st.press_cancel && st.layout.cancel_rect.contains(x, y);
+                        let hit_close = st.press_close && st.layout.close_rect.contains(x, y);
+                        st.press_confirm = false;
+                        st.press_cancel = false;
+                        st.press_close = false;
+                        if hit_confirm {
+                            Some(true)
+                        } else if hit_cancel || hit_close {
+                            Some(false)
+                        } else {
+                            render_confirm(&mut st);
+                            None
+                        }
                     }
                 } else {
                     None
@@ -633,12 +655,24 @@ unsafe extern "system" fn confirm_wnd_proc(
             }
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
+        WM_CLOSE => {
+            // Keep singleton reusable HWND alive on Alt+F4; treat as explicit cancel.
+            finish_confirm(&state_clone, false);
+            LRESULT(0)
+        }
         // Confirmation dialogs MUST NOT dismiss on click-outside (`WA_INACTIVE`);
         // user must explicitly click Confirm, top-right Close, or press Esc.
         WM_ACTIVATE => LRESULT(0),
         WM_DESTROY => {
             vsync_unsubscribe(hwnd, WM_APP_DIALOG_VSYNC_TICK);
             let _ = KillTimer(hwnd, TIMER_ANIM);
+            if let Ok(mut st) = state_clone.try_borrow_mut() {
+                st.hwnd = HWND::default();
+                st.visible = false;
+                st.vsync_active = false;
+                st.timer_ms = 0;
+                st.on_result = None;
+            }
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
@@ -739,8 +773,9 @@ impl InfoCard {
     }
 
     pub fn show(&self, title: impl Into<String>, sections: Vec<InfoSection>) {
-        if let Ok(st) = self.state.try_borrow() {
+        if let Ok(mut st) = self.state.try_borrow_mut() {
             let h = st.hwnd;
+            st.visible = false;
             drop(st);
             unsafe {
                 if !h.0.is_null() && IsWindowVisible(h).as_bool() {
@@ -1000,18 +1035,18 @@ unsafe extern "system" fn info_wnd_proc(
         WM_MOUSEMOVE => {
             let (x, y) = lparam_xy(lparam);
             if let Ok(mut st) = state_clone.try_borrow_mut() {
-                if !st.tracking_leave {
-                    let mut tme = TRACKMOUSEEVENT {
-                        cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
-                        dwFlags: TME_LEAVE,
-                        hwndTrack: hwnd,
-                        dwHoverTime: 0,
-                    };
-                    if TrackMouseEvent(&mut tme).is_ok() {
-                        st.tracking_leave = true;
+                if st.visible && !st.surface.is_closing() {
+                    if !st.tracking_leave {
+                        let mut tme = TRACKMOUSEEVENT {
+                            cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                            dwFlags: TME_LEAVE,
+                            hwndTrack: hwnd,
+                            dwHoverTime: 0,
+                        };
+                        if TrackMouseEvent(&mut tme).is_ok() {
+                            st.tracking_leave = true;
+                        }
                     }
-                }
-                if !st.surface.is_closing() {
                     let hx = st.layout.close_rect.contains(x, y);
                     if hx != st.hover_close {
                         st.hover_close = hx;
@@ -1036,7 +1071,7 @@ unsafe extern "system" fn info_wnd_proc(
         WM_LBUTTONDOWN => {
             let (x, y) = lparam_xy(lparam);
             if let Ok(mut st) = state_clone.try_borrow_mut() {
-                if !st.surface.is_closing() {
+                if st.visible && !st.surface.is_closing() {
                     st.press_close = st.layout.close_rect.contains(x, y);
                     render_info_card(&mut st);
                 }
@@ -1048,15 +1083,17 @@ unsafe extern "system" fn info_wnd_proc(
             if let Ok(mut st) = state_clone.try_borrow_mut() {
                 let hit_close = st.press_close && st.layout.close_rect.contains(x, y);
                 st.press_close = false;
-                if hit_close && st.visible && !st.surface.is_closing() {
-                    st.surface.begin_close();
-                    let mut t = st.timer_ms;
-                    let mut v = st.vsync_active;
-                    sync_timer(hwnd, &st.surface, &mut t, &mut v);
-                    st.timer_ms = t;
-                    st.vsync_active = v;
-                } else {
-                    render_info_card(&mut st);
+                if st.visible && !st.surface.is_closing() {
+                    if hit_close {
+                        st.surface.begin_close();
+                        let mut t = st.timer_ms;
+                        let mut v = st.vsync_active;
+                        sync_timer(hwnd, &st.surface, &mut t, &mut v);
+                        st.timer_ms = t;
+                        st.vsync_active = v;
+                    } else {
+                        render_info_card(&mut st);
+                    }
                 }
             }
             LRESULT(0)
@@ -1095,9 +1132,28 @@ unsafe extern "system" fn info_wnd_proc(
             }
             LRESULT(0)
         }
+        WM_CLOSE => {
+            if let Ok(mut st) = state_clone.try_borrow_mut() {
+                if st.visible && !st.surface.is_closing() {
+                    st.surface.begin_close();
+                    let mut t = st.timer_ms;
+                    let mut v = st.vsync_active;
+                    sync_timer(hwnd, &st.surface, &mut t, &mut v);
+                    st.timer_ms = t;
+                    st.vsync_active = v;
+                }
+            }
+            LRESULT(0)
+        }
         WM_DESTROY => {
             vsync_unsubscribe(hwnd, WM_APP_DIALOG_VSYNC_TICK);
             let _ = KillTimer(hwnd, TIMER_ANIM);
+            if let Ok(mut st) = state_clone.try_borrow_mut() {
+                st.hwnd = HWND::default();
+                st.visible = false;
+                st.vsync_active = false;
+                st.timer_ms = 0;
+            }
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
@@ -1226,8 +1282,13 @@ impl HotkeyRecorderPopup {
         validator: impl Fn(HotkeySpec) -> Result<(), String> + 'static,
         on_finish: impl FnOnce(Option<HotkeySpec>) + 'static,
     ) {
-        if let Ok(st) = self.state.try_borrow() {
+        if let Ok(mut st) = self.state.try_borrow_mut() {
             let h = st.hwnd;
+            // Clear visible & old callbacks BEFORE ShowWindow(SW_HIDE) so synchronous WA_INACTIVE
+            // cannot fire a stale on_finish(None) and re-register the hotkey during the new session.
+            st.visible = false;
+            st.validator = None;
+            st.on_finish = None;
             drop(st);
             unsafe {
                 if !h.0.is_null() && IsWindowVisible(h).as_bool() {
@@ -1600,18 +1661,18 @@ unsafe extern "system" fn hotkey_wnd_proc(
         WM_MOUSEMOVE => {
             let (x, y) = lparam_xy(lparam);
             if let Ok(mut st) = state_clone.try_borrow_mut() {
-                if !st.tracking_leave {
-                    let mut tme = TRACKMOUSEEVENT {
-                        cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
-                        dwFlags: TME_LEAVE,
-                        hwndTrack: hwnd,
-                        dwHoverTime: 0,
-                    };
-                    if TrackMouseEvent(&mut tme).is_ok() {
-                        st.tracking_leave = true;
+                if st.visible && !st.surface.is_closing() {
+                    if !st.tracking_leave {
+                        let mut tme = TRACKMOUSEEVENT {
+                            cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                            dwFlags: TME_LEAVE,
+                            hwndTrack: hwnd,
+                            dwHoverTime: 0,
+                        };
+                        if TrackMouseEvent(&mut tme).is_ok() {
+                            st.tracking_leave = true;
+                        }
                     }
-                }
-                if !st.surface.is_closing() {
                     let hr = st.layout.reset_rect.contains(x, y);
                     let hx = st.layout.close_rect.contains(x, y);
                     if hr != st.hover_reset || hx != st.hover_close {
@@ -1640,7 +1701,7 @@ unsafe extern "system" fn hotkey_wnd_proc(
         WM_LBUTTONDOWN => {
             let (x, y) = lparam_xy(lparam);
             if let Ok(mut st) = state_clone.try_borrow_mut() {
-                if !st.surface.is_closing() {
+                if st.visible && !st.surface.is_closing() {
                     st.press_reset = st.layout.reset_rect.contains(x, y);
                     st.press_close = st.layout.close_rect.contains(x, y);
                     render_hotkey_recorder(&mut st);
@@ -1653,15 +1714,20 @@ unsafe extern "system" fn hotkey_wnd_proc(
             let mut do_reset: Option<HotkeySpec> = None;
             let mut do_close = false;
             if let Ok(mut st) = state_clone.try_borrow_mut() {
-                if st.press_reset && st.layout.reset_rect.contains(x, y) {
-                    do_reset = Some(st.default);
-                } else if st.press_close && st.layout.close_rect.contains(x, y) {
-                    do_close = true;
-                }
-                st.press_reset = false;
-                st.press_close = false;
-                if do_reset.is_none() && !do_close {
-                    render_hotkey_recorder(&mut st);
+                if !st.visible || st.surface.is_closing() {
+                    st.press_reset = false;
+                    st.press_close = false;
+                } else {
+                    if st.press_reset && st.layout.reset_rect.contains(x, y) {
+                        do_reset = Some(st.default);
+                    } else if st.press_close && st.layout.close_rect.contains(x, y) {
+                        do_close = true;
+                    }
+                    st.press_reset = false;
+                    st.press_close = false;
+                    if do_reset.is_none() && !do_close {
+                        render_hotkey_recorder(&mut st);
+                    }
                 }
             }
             if let Some(def) = do_reset {
@@ -1681,24 +1747,26 @@ unsafe extern "system" fn hotkey_wnd_proc(
             if is_modifier_vk(vk) {
                 // Live preview held modifiers
                 if let Ok(mut st) = state_clone.try_borrow_mut() {
-                    let mut parts = Vec::new();
-                    if (mods & HOTKEY_MOD_CONTROL) != 0 {
-                        parts.push("Ctrl");
-                    }
-                    if (mods & HOTKEY_MOD_ALT) != 0 {
-                        parts.push("Alt");
-                    }
-                    if (mods & HOTKEY_MOD_SHIFT) != 0 {
-                        parts.push("Shift");
-                    }
-                    if (mods & HOTKEY_MOD_WIN) != 0 {
-                        parts.push("Win");
-                    }
-                    if !parts.is_empty() {
-                        st.display_text = format!("{}+...", parts.join("+"));
-                        st.status_text = "请再按下主键".into();
-                        st.status_is_error = false;
-                        render_hotkey_recorder(&mut st);
+                    if st.visible && !st.surface.is_closing() {
+                        let mut parts = Vec::new();
+                        if (mods & HOTKEY_MOD_CONTROL) != 0 {
+                            parts.push("Ctrl");
+                        }
+                        if (mods & HOTKEY_MOD_ALT) != 0 {
+                            parts.push("Alt");
+                        }
+                        if (mods & HOTKEY_MOD_SHIFT) != 0 {
+                            parts.push("Shift");
+                        }
+                        if (mods & HOTKEY_MOD_WIN) != 0 {
+                            parts.push("Win");
+                        }
+                        if !parts.is_empty() {
+                            st.display_text = format!("{}+...", parts.join("+"));
+                            st.status_text = "请再按下主键".into();
+                            st.status_is_error = false;
+                            render_hotkey_recorder(&mut st);
+                        }
                     }
                 }
                 return LRESULT(0);
@@ -1721,9 +1789,21 @@ unsafe extern "system" fn hotkey_wnd_proc(
             }
             LRESULT(0)
         }
+        WM_CLOSE => {
+            dismiss_hotkey_recorder(&state_clone);
+            LRESULT(0)
+        }
         WM_DESTROY => {
             vsync_unsubscribe(hwnd, WM_APP_DIALOG_VSYNC_TICK);
             let _ = KillTimer(hwnd, TIMER_ANIM);
+            if let Ok(mut st) = state_clone.try_borrow_mut() {
+                st.hwnd = HWND::default();
+                st.visible = false;
+                st.vsync_active = false;
+                st.timer_ms = 0;
+                st.validator = None;
+                st.on_finish = None;
+            }
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),

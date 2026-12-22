@@ -43,12 +43,12 @@ impl BoxInner {
 
     pub(super) fn start_anim_timer(&mut self) {
         crate::ui::notify_interactive_anim_frame();
-        if !self.vsync_active {
-            self.last_anim_tick = Instant::now();
-            self.vsync_active = true;
-        }
         if !self.hwnd.is_invalid() {
-            vsync_subscribe(self.hwnd, WM_APP_DESKBOX_VSYNC_TICK);
+            let subscribed = vsync_subscribe(self.hwnd, WM_APP_DESKBOX_VSYNC_TICK);
+            if !self.vsync_active {
+                self.last_anim_tick = Instant::now();
+            }
+            self.vsync_active = subscribed;
         }
     }
 
@@ -603,6 +603,8 @@ impl BoxInner {
         self.backend.notify_external_bounds(self.win_x, self.win_y, self.win_w, self.win_h);
         self.sync_blur_layer();
         self.register_peer_rect();
+        // Re-render immediately so the GPU swap chain resizes instead of stretching the expanded frame.
+        let _ = self.render();
     }
 
     pub(super) fn step_box_animations(&mut self) {

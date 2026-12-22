@@ -1096,6 +1096,7 @@ pub fn parse_toml(input: &str) -> DeskBoxConfig {
     let mut in_items_array = false;
     let mut in_todos_array = false;
     let mut in_snap_entries_array = false;
+    let mut in_unknown_section = false;
     let mut raw_todo_lines: Vec<String> = Vec::new();
     let mut raw_snap_lines: Vec<String> = Vec::new();
 
@@ -1110,6 +1111,7 @@ pub fn parse_toml(input: &str) -> DeskBoxConfig {
             in_items_array = false;
             in_todos_array = false;
             in_snap_entries_array = false;
+            in_unknown_section = false;
             if let Some(mut prev) = cur_box.take() {
                 if !raw_todo_lines.is_empty() {
                     prev.todos = raw_todo_lines
@@ -1181,6 +1183,32 @@ pub fn parse_toml(input: &str) -> DeskBoxConfig {
             continue;
         }
         if line.starts_with('[') {
+            if let Some(mut prev) = cur_box.take() {
+                if !raw_todo_lines.is_empty() {
+                    prev.todos = raw_todo_lines
+                        .drain(..)
+                        .filter_map(|l| TodoItem::decode_line(&l))
+                        .collect();
+                }
+                cfg.boxes.push(prev);
+            }
+            if let Some(mut prev_snap) = cur_snap.take() {
+                if !raw_snap_lines.is_empty() {
+                    prev_snap.boxes = raw_snap_lines
+                        .drain(..)
+                        .filter_map(|l| decode_layout_entry_line(&l))
+                        .collect();
+                }
+                if !prev_snap.topology_key.trim().is_empty() && !prev_snap.boxes.is_empty() {
+                    cfg.layout_snapshots.push(prev_snap);
+                }
+            }
+            raw_todo_lines.clear();
+            raw_snap_lines.clear();
+            in_unknown_section = true;
+            continue;
+        }
+        if in_unknown_section {
             continue;
         }
 
@@ -1918,5 +1946,37 @@ items = ['C:\Recovered\[ok]\b.txt']
         assert!(restored.apply_topology_snapshot(&single_key));
         assert_eq!(restored.boxes[0].monitor_id, r"\\.\DISPLAY1");
         assert!((restored.boxes[0].x_dip - 1200.0).abs() < 0.2);
+    }
+
+    #[test]
+    fn parse_toml_ignores_unknown_sections_without_bleeding_into_preceding_entries() {
+        let raw = r#"
+enabled = true
+
+[[boxes]]
+id = 1
+title = "KeepMe"
+x_dip = 100.0
+y_dip = 200.0
+
+[future_section]
+title = "Corrupted"
+x_dip = 999.0
+
+[[layout_snapshots]]
+topology_key = "topo_a"
+entries = [
+  "1|\\\\.\\DISPLAY1|100.0|200.0|320.0|240.0|false|false",
+]
+
+[[other_future_list]]
+topology_key = "bad"
+"#;
+        let parsed = parse_toml(raw);
+        assert_eq!(parsed.boxes.len(), 1);
+        assert_eq!(parsed.boxes[0].title, "KeepMe");
+        assert!((parsed.boxes[0].x_dip - 100.0).abs() < 1e-4);
+        assert_eq!(parsed.layout_snapshots.len(), 1);
+        assert_eq!(parsed.layout_snapshots[0].topology_key, "topo_a");
     }
 }
