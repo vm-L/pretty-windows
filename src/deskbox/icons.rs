@@ -15,7 +15,7 @@ use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_PIXEL_FORMAT, D2D_SIZE_U,
 };
 use windows::Win32::Graphics::Direct2D::{
-    ID2D1Bitmap, ID2D1DCRenderTarget, D2D1_BITMAP_PROPERTIES,
+    ID2D1Bitmap, ID2D1RenderTarget, D2D1_BITMAP_PROPERTIES,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::{
@@ -264,7 +264,7 @@ impl RtIconBitmaps {
 
     pub fn get_or_upload(
         &mut self,
-        rt: &ID2D1DCRenderTarget,
+        rt: &ID2D1RenderTarget,
         key: &str,
         decoded: &DecodedIcon,
     ) -> Option<ID2D1Bitmap> {

@@ -221,7 +221,19 @@ impl BoxInner {
             full_layout.card_rect.right,
             full_layout.card_rect.top + grad_h_px_f.max(1.0),
         );
+        let full_card_rr = D2D1_ROUNDED_RECT {
+            rect: d2d_rect(full_layout.card_rect),
+            radiusX: full_layout.card_radius,
+            radiusY: full_layout.card_radius,
+        };
         self.draw_card_glass_body_on(&rt_base, &full_layout.card_rect, &grad_rect, recipe, s);
+        self.draw_silk_overlay_on(
+            &rt_base,
+            full_layout.card_rect,
+            &full_card_rr,
+            full_layout.card_rect.height(),
+            recipe,
+        );
         self.draw_content_body_on(
             &rt_base,
             &full_layout,
@@ -525,6 +537,42 @@ impl BoxInner {
                 },
                 &sheen_stops,
             );
+        }
+    }
+
+    /// Draws the animated liquid-silk bitmap onto `rt` (used when baking `anim_body_brush` so
+    /// silk stays strictly behind item icons and labels during collapse/expand springs).
+    pub(super) unsafe fn draw_silk_overlay_on(
+        &self,
+        rt: &ID2D1RenderTarget,
+        card_rect: RectF,
+        card_rr: &D2D1_ROUNDED_RECT,
+        full_card_h: f32,
+        recipe: &PopupGlassRecipe,
+    ) {
+        if self.surface_style != GlassSurfaceStyle::LiquidGlass || recipe.silk_alpha <= 0.002 {
+            return;
+        }
+        let Some(ref silk) = self.silk_bmp else {
+            return;
+        };
+        let props = D2D1_BITMAP_BRUSH_PROPERTIES {
+            extendModeX: D2D1_EXTEND_MODE_CLAMP,
+            extendModeY: D2D1_EXTEND_MODE_CLAMP,
+            interpolationMode: D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+        };
+        if let Ok(brush) = rt.CreateBitmapBrush(silk, Some(&props), None) {
+            let mat = Matrix3x2 {
+                M11: card_rect.width().max(1.0) / (SILK_W as f32),
+                M12: 0.0,
+                M21: 0.0,
+                M22: full_card_h.max(1.0) / (SILK_H as f32),
+                M31: card_rect.left,
+                M32: card_rect.top,
+            };
+            brush.SetTransform(&mat);
+            brush.SetOpacity((recipe.silk_alpha * 0.68).clamp(0.0, 1.0));
+            rt.FillRoundedRectangle(card_rr, &brush);
         }
     }
 

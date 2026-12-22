@@ -551,7 +551,65 @@ impl DeskBoxSpec {
     }
 }
 
-/// Global user configuration for the DeskBox module, stored in `<exe_dir>/DeskBox.toml`.
+/// Physical descriptor of one attached display used to build deterministic topology fingerprints.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MonitorTopologyEntry {
+    pub monitor_id: String,
+    pub width_px: i32,
+    pub height_px: i32,
+    pub dpi: u32,
+}
+
+/// Computes a deterministic, order-independent fingerprint for the currently attached monitor set.
+/// Format: `id:WxH@dpi|...` sorted case-insensitively by `monitor_id`.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn compute_monitor_topology_key(monitors: &[MonitorTopologyEntry]) -> String {
+    if monitors.is_empty() {
+        return String::new();
+    }
+    let mut sorted: Vec<MonitorTopologyEntry> = monitors.to_vec();
+    sorted.sort_by(|a, b| {
+        a.monitor_id
+            .to_ascii_lowercase()
+            .cmp(&b.monitor_id.to_ascii_lowercase())
+            .then_with(|| a.width_px.cmp(&b.width_px))
+            .then_with(|| a.height_px.cmp(&b.height_px))
+            .then_with(|| a.dpi.cmp(&b.dpi))
+    });
+    let mut out = String::new();
+    for (i, m) in sorted.iter().enumerate() {
+        if i > 0 {
+            out.push('|');
+        }
+        let id = m.monitor_id.trim().to_ascii_lowercase();
+        out.push_str(&format!("{id}:{}x{}@{}", m.width_px, m.height_px, m.dpi.max(96)));
+    }
+    out
+}
+
+/// Saved per-box geometry inside a specific monitor topology snapshot.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BoxLayoutEntry {
+    pub box_id: u64,
+    pub monitor_id: String,
+    pub x_dip: f32,
+    pub y_dip: f32,
+    pub w_dip: f32,
+    pub h_dip: f32,
+    pub collapsed: bool,
+    pub edge_auto_hide: bool,
+}
+
+/// Saved multi-monitor layout snapshot keyed by `compute_monitor_topology_key`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TopologyLayoutSnapshot {
+    pub topology_key: String,
+    pub boxes: Vec<BoxLayoutEntry>,
+}
+
+const MAX_TOPOLOGY_SNAPSHOTS: usize = 12;
+
+/// Global user configuration for the DeskBox module, stored in `<exe_dir>/data/DeskBox.toml`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct DeskBoxConfig {
     pub enabled: bool,
@@ -559,6 +617,7 @@ pub struct DeskBoxConfig {
     pub default_view_mode: BoxViewMode,
     pub next_box_id: u64,
     pub boxes: Vec<DeskBoxSpec>,
+    pub layout_snapshots: Vec<TopologyLayoutSnapshot>,
 }
 
 impl Default for DeskBoxConfig {
@@ -569,11 +628,91 @@ impl Default for DeskBoxConfig {
             default_view_mode: BoxViewMode::MediumIcons,
             next_box_id: 1,
             boxes: Vec::new(),
+            layout_snapshots: Vec::new(),
         }
     }
 }
 
 impl DeskBoxConfig {
+    /// Captures all current box geometries under `topology_key` (keeping the most recent 12 topologies).
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn record_topology_snapshot(&mut self, topology_key: &str) {
+        let key = topology_key.trim();
+        if key.is_empty() || self.boxes.is_empty() {
+            return;
+        }
+        let entries: Vec<BoxLayoutEntry> = self
+            .boxes
+            .iter()
+            .map(|b| BoxLayoutEntry {
+                box_id: b.id,
+                monitor_id: b.monitor_id.clone(),
+                x_dip: b.x_dip,
+                y_dip: b.y_dip,
+                w_dip: b.w_dip,
+                h_dip: b.h_dip,
+                collapsed: b.collapsed,
+                edge_auto_hide: b.edge_auto_hide,
+            })
+            .collect();
+        if let Some(pos) = self
+            .layout_snapshots
+            .iter()
+            .position(|s| s.topology_key == key)
+        {
+            let mut snap = self.layout_snapshots.remove(pos);
+            snap.boxes = entries;
+            self.layout_snapshots.push(snap);
+        } else {
+            self.layout_snapshots.push(TopologyLayoutSnapshot {
+                topology_key: key.to_string(),
+                boxes: entries,
+            });
+            while self.layout_snapshots.len() > MAX_TOPOLOGY_SNAPSHOTS {
+                self.layout_snapshots.remove(0);
+            }
+        }
+    }
+
+    /// Restores saved box geometries matching `topology_key`. Returns `true` if a snapshot existed
+    /// and updated at least one box.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn apply_topology_snapshot(&mut self, topology_key: &str) -> bool {
+        let key = topology_key.trim();
+        if key.is_empty() {
+            return false;
+        }
+        let Some(pos) = self
+            .layout_snapshots
+            .iter()
+            .position(|s| s.topology_key == key)
+        else {
+            return false;
+        };
+        let snap = self.layout_snapshots.remove(pos);
+        let mut applied = false;
+        for entry in &snap.boxes {
+            if let Some(spec) = self.boxes.iter_mut().find(|b| b.id == entry.box_id) {
+                spec.monitor_id = entry.monitor_id.clone();
+                spec.x_dip = entry.x_dip;
+                spec.y_dip = entry.y_dip;
+                spec.w_dip = entry.w_dip.max(super::layout::BOX_MIN_WIDTH_DIP);
+                spec.h_dip = entry.h_dip.max(super::layout::BOX_MIN_HEIGHT_DIP);
+                spec.collapsed = entry.collapsed;
+                spec.edge_auto_hide = entry.edge_auto_hide;
+                applied = true;
+            }
+        }
+        self.layout_snapshots.push(snap);
+        applied
+    }
+
+    /// Returns a cloned snapshot matching `topology_key`, if present.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn snapshot_for_topology(&self, topology_key: &str) -> Option<&TopologyLayoutSnapshot> {
+        let key = topology_key.trim();
+        self.layout_snapshots.iter().find(|s| s.topology_key == key)
+    }
     /// Allocates the next unique non-zero box ID.
     #[cfg_attr(not(windows), allow(dead_code))]
     pub fn alloc_box_id(&mut self) -> u64 {
@@ -893,7 +1032,59 @@ pub fn to_toml_string(cfg: &DeskBoxConfig) -> String {
             out.push_str("]\n");
         }
     }
+
+    for snap in &cfg.layout_snapshots {
+        if snap.topology_key.trim().is_empty() || snap.boxes.is_empty() {
+            continue;
+        }
+        out.push_str("\n[[layout_snapshots]]\n");
+        out.push_str(&format!(
+            "topology_key = \"{}\"\n",
+            escape_toml_str(&snap.topology_key)
+        ));
+        out.push_str("entries = [\n");
+        for e in &snap.boxes {
+            let line = format!(
+                "{}|{}|{:.1}|{:.1}|{:.1}|{:.1}|{}|{}",
+                e.box_id,
+                e.monitor_id.replace('|', ""),
+                e.x_dip,
+                e.y_dip,
+                e.w_dip.max(super::layout::BOX_MIN_WIDTH_DIP),
+                e.h_dip.max(super::layout::BOX_MIN_HEIGHT_DIP),
+                if e.collapsed { 1 } else { 0 },
+                if e.edge_auto_hide { 1 } else { 0 },
+            );
+            out.push_str(&format!("    \"{}\",\n", escape_toml_str(&line)));
+        }
+        out.push_str("]\n");
+    }
     out
+}
+
+fn decode_layout_entry_line(raw: &str) -> Option<BoxLayoutEntry> {
+    let mut parts = raw.split('|');
+    let box_id = parts.next()?.trim().parse::<u64>().ok()?;
+    let monitor_id = parts.next()?.to_string();
+    let x_dip = parts.next()?.trim().parse::<f32>().ok()?;
+    let y_dip = parts.next()?.trim().parse::<f32>().ok()?;
+    let w_dip = parts.next()?.trim().parse::<f32>().ok()?;
+    let h_dip = parts.next()?.trim().parse::<f32>().ok()?;
+    let collapsed = matches!(parts.next()?.trim(), "1" | "true");
+    let edge_auto_hide = matches!(parts.next()?.trim(), "1" | "true");
+    if !x_dip.is_finite() || !y_dip.is_finite() || !w_dip.is_finite() || !h_dip.is_finite() {
+        return None;
+    }
+    Some(BoxLayoutEntry {
+        box_id,
+        monitor_id,
+        x_dip,
+        y_dip,
+        w_dip: w_dip.max(super::layout::BOX_MIN_WIDTH_DIP),
+        h_dip: h_dip.max(super::layout::BOX_MIN_HEIGHT_DIP),
+        collapsed,
+        edge_auto_hide,
+    })
 }
 
 /// Parses `DeskBox.toml`, ignoring unrecognized keys gracefully.
@@ -901,9 +1092,12 @@ pub fn parse_toml(input: &str) -> DeskBoxConfig {
     let input = input.trim_start_matches('\u{feff}');
     let mut cfg = DeskBoxConfig::default();
     let mut cur_box: Option<DeskBoxSpec> = None;
+    let mut cur_snap: Option<TopologyLayoutSnapshot> = None;
     let mut in_items_array = false;
     let mut in_todos_array = false;
+    let mut in_snap_entries_array = false;
     let mut raw_todo_lines: Vec<String> = Vec::new();
+    let mut raw_snap_lines: Vec<String> = Vec::new();
 
     for raw_line in input.lines() {
         let stripped = strip_toml_comment(raw_line);
@@ -912,9 +1106,10 @@ pub fn parse_toml(input: &str) -> DeskBoxConfig {
             continue;
         }
 
-        if line == "[[boxes]]" {
+        if line == "[[boxes]]" || line == "[[layout_snapshots]]" {
             in_items_array = false;
             in_todos_array = false;
+            in_snap_entries_array = false;
             if let Some(mut prev) = cur_box.take() {
                 if !raw_todo_lines.is_empty() {
                     prev.todos = raw_todo_lines
@@ -924,8 +1119,27 @@ pub fn parse_toml(input: &str) -> DeskBoxConfig {
                 }
                 cfg.boxes.push(prev);
             }
+            if let Some(mut prev_snap) = cur_snap.take() {
+                if !raw_snap_lines.is_empty() {
+                    prev_snap.boxes = raw_snap_lines
+                        .drain(..)
+                        .filter_map(|l| decode_layout_entry_line(&l))
+                        .collect();
+                }
+                if !prev_snap.topology_key.trim().is_empty() && !prev_snap.boxes.is_empty() {
+                    cfg.layout_snapshots.push(prev_snap);
+                }
+            }
             raw_todo_lines.clear();
-            cur_box = Some(DeskBoxSpec::new_collection(0, "桌面收纳", 48.0, 48.0));
+            raw_snap_lines.clear();
+            if line == "[[boxes]]" {
+                cur_box = Some(DeskBoxSpec::new_collection(0, "桌面收纳", 48.0, 48.0));
+            } else {
+                cur_snap = Some(TopologyLayoutSnapshot {
+                    topology_key: String::new(),
+                    boxes: Vec::new(),
+                });
+            }
             continue;
         }
 
@@ -953,6 +1167,19 @@ pub fn parse_toml(input: &str) -> DeskBoxConfig {
             }
             continue;
         }
+        if in_snap_entries_array {
+            let ended = parse_array_fragment(line, &mut raw_snap_lines);
+            if ended {
+                in_snap_entries_array = false;
+                if let Some(ref mut snap) = cur_snap {
+                    snap.boxes = raw_snap_lines
+                        .drain(..)
+                        .filter_map(|l| decode_layout_entry_line(&l))
+                        .collect();
+                }
+            }
+            continue;
+        }
         if line.starts_with('[') {
             continue;
         }
@@ -962,6 +1189,32 @@ pub fn parse_toml(input: &str) -> DeskBoxConfig {
         };
         let key = k_raw.trim();
         let val = v_raw.trim();
+
+        if let Some(ref mut snap) = cur_snap {
+            match key {
+                "topology_key" => {
+                    if let Some(s) = parse_toml_string_literal(val) {
+                        snap.topology_key = s;
+                    }
+                }
+                "entries" => {
+                    if let Some(after_open) = val.strip_prefix('[') {
+                        raw_snap_lines.clear();
+                        let ended = parse_array_fragment(after_open, &mut raw_snap_lines);
+                        if ended {
+                            snap.boxes = raw_snap_lines
+                                .drain(..)
+                                .filter_map(|l| decode_layout_entry_line(&l))
+                                .collect();
+                        } else {
+                            in_snap_entries_array = true;
+                        }
+                    }
+                }
+                _ => {}
+            }
+            continue;
+        }
 
         if let Some(ref mut spec) = cur_box {
             match key {
@@ -1117,6 +1370,17 @@ pub fn parse_toml(input: &str) -> DeskBoxConfig {
                 .collect();
         }
         cfg.boxes.push(last);
+    }
+    if let Some(mut last_snap) = cur_snap.take() {
+        if !raw_snap_lines.is_empty() {
+            last_snap.boxes = raw_snap_lines
+                .drain(..)
+                .filter_map(|l| decode_layout_entry_line(&l))
+                .collect();
+        }
+        if !last_snap.topology_key.trim().is_empty() && !last_snap.boxes.is_empty() {
+            cfg.layout_snapshots.push(last_snap);
+        }
     }
 
     // Repair missing or duplicate box IDs cleanly.
@@ -1302,6 +1566,7 @@ mod tests {
             default_view_mode: BoxViewMode::SmallIcons,
             next_box_id: 5,
             boxes: Vec::new(),
+            layout_snapshots: Vec::new(),
         };
 
         let mut b1 = DeskBoxSpec::new_collection(1, "常用 \"工作\" 工具 #1", 60.5, 92.0);
@@ -1598,5 +1863,60 @@ items = ['C:\Recovered\[ok]\b.txt']
         parsed_note.toggle_todo(0);
         assert_eq!(parsed_note.clear_completed_todos(), 1);
         assert_eq!(parsed_note.todos.len(), 2);
+    }
+
+    #[test]
+    fn topology_key_is_deterministic_and_snapshots_round_trip_without_loss() {
+        let m1 = MonitorTopologyEntry {
+            monitor_id: r"\\.\DISPLAY2".into(),
+            width_px: 2560,
+            height_px: 1440,
+            dpi: 120,
+        };
+        let m2 = MonitorTopologyEntry {
+            monitor_id: r"\\.\DISPLAY1".into(),
+            width_px: 1920,
+            height_px: 1080,
+            dpi: 96,
+        };
+        let k_ab = compute_monitor_topology_key(&[m1.clone(), m2.clone()]);
+        let k_ba = compute_monitor_topology_key(&[m2.clone(), m1]);
+        assert_eq!(k_ab, k_ba, "topology key must be order-independent");
+        assert!(k_ab.contains(r"\\.\display1:1920x1080@96"));
+        assert!(k_ab.contains(r"\\.\display2:2560x1440@120"));
+
+        let single_key = compute_monitor_topology_key(&[m2]);
+        assert_ne!(k_ab, single_key);
+
+        let mut cfg = DeskBoxConfig::default();
+        cfg.enabled = true;
+        let mut b = DeskBoxSpec::new_collection(1, "工具", 2100.0, 120.0);
+        b.monitor_id = r"\\.\DISPLAY2".into();
+        cfg.boxes.push(b);
+
+        // Save dual-monitor layout snapshot.
+        cfg.record_topology_snapshot(&k_ab);
+
+        // Simulate unplugging DISPLAY2 -> box clamped to DISPLAY1 and saved under single_key.
+        cfg.boxes[0].monitor_id = r"\\.\DISPLAY1".into();
+        cfg.boxes[0].x_dip = 1200.0;
+        cfg.boxes[0].y_dip = 64.0;
+        cfg.record_topology_snapshot(&single_key);
+
+        // Round-trip via TOML.
+        let parsed = parse_toml(&to_toml_string(&cfg));
+        assert_eq!(parsed.layout_snapshots.len(), 2);
+
+        // Replug DISPLAY2 -> restores exact dual-monitor position losslessly.
+        let mut restored = parsed;
+        assert!(restored.apply_topology_snapshot(&k_ab));
+        assert_eq!(restored.boxes[0].monitor_id, r"\\.\DISPLAY2");
+        assert!((restored.boxes[0].x_dip - 2100.0).abs() < 0.2);
+        assert!((restored.boxes[0].y_dip - 120.0).abs() < 0.2);
+
+        // Switch back to single monitor -> restores single-monitor layout cleanly.
+        assert!(restored.apply_topology_snapshot(&single_key));
+        assert_eq!(restored.boxes[0].monitor_id, r"\\.\DISPLAY1");
+        assert!((restored.boxes[0].x_dip - 1200.0).abs() < 0.2);
     }
 }

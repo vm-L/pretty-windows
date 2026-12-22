@@ -1,11 +1,12 @@
 use super::{
     TrayMenuInner, SHELL_DEACTIVATE_GRACE_MS, TIMER_MENU_FLOW_ID, WM_APP_TRAY_DESKBOX_ACTION,
     WM_APP_TRAY_EXIT, WM_APP_TRAY_FILESEARCHER_ACTION, WM_APP_TRAY_MENU_CLOSED,
-    WM_APP_TRAY_SET_TASKBAR_STYLE, WM_APP_TRAY_TOGGLE_AUTOSTART, WM_APP_TRAY_TOGGLE_MEDIABAR,
-    WM_APP_TRAY_TOGGLE_MONITORBAR, WM_MOUSELEAVE_MSG,
+    WM_APP_TRAY_MENU_VSYNC, WM_APP_TRAY_SET_TASKBAR_STYLE, WM_APP_TRAY_TOGGLE_AUTOSTART,
+    WM_APP_TRAY_TOGGLE_MEDIABAR, WM_APP_TRAY_TOGGLE_MONITORBAR, WM_MOUSELEAVE_MSG,
 };
 use super::super::layout::{TrayMenuHover, TrayMenuItem, TraySubmenuKind};
 use crate::system::is_shell_or_flyout_window;
+use crate::ui::glass::vsync_ack;
 use crate::ui::PopupAnimPhase;
 use std::cell::RefCell;
 use std::mem::size_of;
@@ -89,6 +90,32 @@ pub(super) unsafe extern "system" fn tray_menu_wnd_proc(
             if wparam.0 as u16 == VK_ESCAPE.0 {
                 if let Ok(mut state) = rc.try_borrow_mut() {
                     state.begin_close();
+                }
+            }
+            LRESULT(0)
+        }
+        WM_APP_TRAY_MENU_VSYNC => {
+            vsync_ack(hwnd, WM_APP_TRAY_MENU_VSYNC);
+            if IsWindowVisible(hwnd).as_bool() {
+                let finished = if let Ok(mut state) = rc.try_borrow_mut() {
+                    let now = Instant::now();
+                    let raw_dt = now.duration_since(state.last_flow_tick).as_secs_f32();
+                    state.last_flow_tick = now;
+                    let dt_flow = raw_dt.clamp(0.001, 0.1);
+                    let dt_anim = raw_dt.clamp(0.001, 0.035);
+                    state.flow_phase += f64::from(dt_flow);
+                    if state.advance_animations(dt_anim) {
+                        true
+                    } else {
+                        state.sync_timer_rate();
+                        let _ = state.render();
+                        false
+                    }
+                } else {
+                    false
+                };
+                if finished {
+                    finish_close_tray_menu(hwnd, &rc);
                 }
             }
             LRESULT(0)

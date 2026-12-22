@@ -5,13 +5,13 @@ use crate::ui::{
 };
 use std::time::{Duration, Instant};
 use windows::Win32::Graphics::Direct2D::Common::{D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_GRADIENT_STOP, D2D1_PIXEL_FORMAT, D2D_POINT_2F, D2D_RECT_F, D2D_SIZE_U};
-use windows::Win32::Graphics::Direct2D::{ID2D1Bitmap, ID2D1BitmapBrush, ID2D1DCRenderTarget, ID2D1Geometry, D2D1_BITMAP_BRUSH_PROPERTIES, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR, D2D1_BITMAP_PROPERTIES, D2D1_EXTEND_MODE_CLAMP, D2D1_EXTEND_MODE_WRAP, D2D1_GAMMA_2_2, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_ROUNDED_RECT};
+use windows::Win32::Graphics::Direct2D::{ID2D1Bitmap, ID2D1BitmapBrush, ID2D1Geometry, ID2D1RenderTarget, D2D1_BITMAP_BRUSH_PROPERTIES, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR, D2D1_BITMAP_PROPERTIES, D2D1_EXTEND_MODE_CLAMP, D2D1_EXTEND_MODE_WRAP, D2D1_GAMMA_2_2, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_ROUNDED_RECT};
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 
 /// Regenerates the 64x48 offscreen liquid-silk bitmap at ~30 FPS when needed.
 #[allow(clippy::too_many_arguments)]
 pub fn update_silk_bitmap(
-    rt: &ID2D1DCRenderTarget,
+    rt: &ID2D1RenderTarget,
     silk_bmp: &mut Option<ID2D1Bitmap>,
     silk_buf: &mut Vec<u8>,
     last_silk_tick: &mut Option<Instant>,
@@ -100,7 +100,7 @@ impl PopupNoiseCache {
 
     pub fn ensure_brush(
         &mut self,
-        rt: &ID2D1DCRenderTarget,
+        rt: &ID2D1RenderTarget,
         max_alpha: u8,
     ) -> Option<&ID2D1BitmapBrush> {
         if max_alpha == 0 {
@@ -145,8 +145,37 @@ impl PopupNoiseCache {
 /// Draws the style-harmonized glass interior layers (blurred backdrop, neutral base, frosted veil, grain, silk, diagonal sheen).
 #[allow(clippy::too_many_arguments)]
 pub unsafe fn draw_glass_interior(
-    rt: &ID2D1DCRenderTarget,
+    rt: &ID2D1RenderTarget,
     bounds: RectF,
+    win_w: i32,
+    win_h: i32,
+    backdrop_bmp: Option<&ID2D1Bitmap>,
+    silk_bmp: Option<&ID2D1Bitmap>,
+    light_glass: bool,
+    recipe: &PopupGlassRecipe,
+    noise_cache: &mut PopupNoiseCache,
+) {
+    draw_glass_interior_with_grad_ref(
+        rt,
+        bounds,
+        bounds,
+        win_w,
+        win_h,
+        backdrop_bmp,
+        silk_bmp,
+        light_glass,
+        recipe,
+        noise_cache,
+    );
+}
+
+/// Same as `draw_glass_interior`, but anchors the frosted-veil and diagonal sheen gradients
+/// to a fixed `grad_ref` rectangle so expanding/morphing cascading submenus never shift brightness.
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn draw_glass_interior_with_grad_ref(
+    rt: &ID2D1RenderTarget,
+    fill_bounds: RectF,
+    grad_ref: RectF,
     win_w: i32,
     win_h: i32,
     backdrop_bmp: Option<&ID2D1Bitmap>,
@@ -178,7 +207,7 @@ pub unsafe fn draw_glass_interior(
             a: (recipe.tint_alpha + 0.28).clamp(0.45, 0.94),
         };
         if let Ok(fb_brush) = rt.CreateSolidColorBrush(&fallback_bg, None) {
-            rt.FillRectangle(&d2d_rect(bounds), &fb_brush);
+            rt.FillRectangle(&d2d_rect(fill_bounds), &fb_brush);
         }
     }
 
@@ -189,7 +218,7 @@ pub unsafe fn draw_glass_interior(
         a: recipe.tint_alpha,
     };
     if let Ok(base_brush) = rt.CreateSolidColorBrush(&glass_base, None) {
-        rt.FillRectangle(&d2d_rect(bounds), &base_brush);
+        rt.FillRectangle(&d2d_rect(fill_bounds), &base_brush);
     }
 
     if recipe.frost_veil_top_alpha > 0.002 {
@@ -227,23 +256,23 @@ pub unsafe fn draw_glass_interior(
         {
             let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
                 startPoint: D2D_POINT_2F {
-                    x: bounds.left,
-                    y: bounds.top,
+                    x: grad_ref.left,
+                    y: grad_ref.top,
                 },
                 endPoint: D2D_POINT_2F {
-                    x: bounds.left,
-                    y: bounds.bottom,
+                    x: grad_ref.left,
+                    y: grad_ref.bottom,
                 },
             };
             if let Ok(veil_brush) = rt.CreateLinearGradientBrush(&props, None, &sc) {
-                rt.FillRectangle(&d2d_rect(bounds), &veil_brush);
+                rt.FillRectangle(&d2d_rect(fill_bounds), &veil_brush);
             }
         }
     }
 
     if recipe.grain_max_alpha > 0 {
         if let Some(noise_brush) = noise_cache.ensure_brush(rt, recipe.grain_max_alpha) {
-            rt.FillRectangle(&d2d_rect(bounds), noise_brush);
+            rt.FillRectangle(&d2d_rect(fill_bounds), noise_brush);
         }
     }
 
@@ -295,16 +324,16 @@ pub unsafe fn draw_glass_interior(
         {
             let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
                 startPoint: D2D_POINT_2F {
-                    x: bounds.left,
-                    y: bounds.top,
+                    x: grad_ref.left,
+                    y: grad_ref.top,
                 },
                 endPoint: D2D_POINT_2F {
-                    x: bounds.right,
-                    y: bounds.bottom,
+                    x: grad_ref.right,
+                    y: grad_ref.bottom,
                 },
             };
             if let Ok(sheen_brush) = rt.CreateLinearGradientBrush(&props, None, &sc) {
-                rt.FillRectangle(&d2d_rect(bounds), &sheen_brush);
+                rt.FillRectangle(&d2d_rect(fill_bounds), &sheen_brush);
             }
         }
     }
@@ -313,7 +342,7 @@ pub unsafe fn draw_glass_interior(
 /// Draws 3-pass ambient shadows behind a standalone closed rounded Liquid Glass card.
 #[allow(dead_code)]
 pub unsafe fn draw_rounded_card_shadows(
-    rt: &ID2D1DCRenderTarget,
+    rt: &ID2D1RenderTarget,
     card_rect: RectF,
     radius: f32,
     win_w: f32,
@@ -390,7 +419,7 @@ fn rim_gradient_stops(recipe: &PopupGlassRecipe) -> [D2D1_GRADIENT_STOP; 3] {
 /// Draws the restrained vertical-gradient glass rim highlight around a standalone closed rounded card.
 #[allow(dead_code)]
 pub unsafe fn draw_rounded_card_rim(
-    rt: &ID2D1DCRenderTarget,
+    rt: &ID2D1RenderTarget,
     card_rect: RectF,
     radius: f32,
     s: f32,
@@ -436,7 +465,7 @@ pub unsafe fn draw_rounded_card_rim(
 
 /// Draws the restrained glass rim highlight along an arbitrary closed/unified geometry contour.
 pub unsafe fn draw_geometry_rim(
-    rt: &ID2D1DCRenderTarget,
+    rt: &ID2D1RenderTarget,
     geo: &ID2D1Geometry,
     left_x: f32,
     top_y: f32,

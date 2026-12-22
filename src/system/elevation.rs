@@ -24,6 +24,7 @@ use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoUninitialize, IDispatch, IServiceProvider,
     CLSCTX_INPROC_SERVER, CLSCTX_LOCAL_SERVER, COINIT_APARTMENTTHREADED, COINIT_MULTITHREADED,
 };
+use windows::Win32::System::ProcessStatus::K32EmptyWorkingSet;
 use windows::Win32::System::Registry::{
     RegCloseKey, RegOpenKeyExW, HKEY, HKEY_LOCAL_MACHINE, KEY_READ,
 };
@@ -924,6 +925,14 @@ pub fn install_elevated_autostart_task(exe_path: &Path) -> bool {
         "/Create /TN \"{ELEVATED_TASK_NAME}\" /SC ONLOGON /RL HIGHEST /TR {tr_value} /F"
     ));
     fallback == Some(0) && is_elevated_autostart_task_enabled()
+}
+
+/// Hints Windows to trim idle/transient pages from the process working set (e.g. after full MFT scan
+/// or entering lock screen) so Task Manager reflects steady-state memory usage accurately.
+pub fn trim_process_working_set() {
+    unsafe {
+        let _ = K32EmptyWorkingSet(GetCurrentProcess());
+    }
 }
 
 /// Removes the highest-privilege Task Scheduler autostart task if present.

@@ -87,6 +87,7 @@ pub(super) unsafe fn handle_capture_changed(hwnd: HWND, rc: &Rc<RefCell<BoxInner
     if let Some((wx, wy, ww, wh)) = commit_swp {
         let _ = SetWindowPos(hwnd, None, wx, wy, ww, wh, SWP_NOZORDER | SWP_NOACTIVATE);
         if let Ok(mut st) = rc.try_borrow_mut() {
+            st.backend.notify_external_bounds(wx, wy, ww, wh);
             st.sync_blur_layer();
             st.register_peer_rect();
             let _ = st.render();
@@ -701,7 +702,7 @@ pub(super) unsafe fn handle_mouse_move(
                 }
                 if next_hover != st.hover || header_changed || sb_changed || hover_expand_started {
                     st.hover = next_hover;
-                    // While a collapse/expand spring is actively ticking at 120 FPS, avoid
+                    // While a collapse/expand spring is actively ticking at VSync, avoid
                     // redundant synchronous redraws on high-polling-rate mouse jitter; frame 0
                     // (`hover_expand_started`) still renders immediately with zero latency.
                     if hover_expand_started || !st.collapse_animating {
@@ -722,6 +723,8 @@ pub(super) unsafe fn handle_mouse_move(
         };
         let _ = SetWindowPos(hwnd, None, wx, wy, ww, wh, swp_flags);
         if let Ok(mut st) = rc.try_borrow_mut() {
+            let (bx, by, bw, bh) = (st.win_x, st.win_y, st.win_w, st.win_h);
+            st.backend.notify_external_bounds(bx, by, bw, bh);
             st.sync_blur_layer();
             st.register_peer_rect();
             if let Some((siblings, chain_work, chain_dpi)) = pending_chain_siblings {

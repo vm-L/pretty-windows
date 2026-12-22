@@ -1,6 +1,7 @@
+use super::d2d_rect;
 use crate::ui::{RectF, PANEL_RADIUS_DIP, STEP_MENISCUS_DIP};
 use windows::Win32::Graphics::Direct2D::Common::{D2D1_BEZIER_SEGMENT, D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_END_CLOSED, D2D_POINT_2F, D2D_SIZE_F};
-use windows::Win32::Graphics::Direct2D::{ID2D1DCRenderTarget, ID2D1Factory1, ID2D1GeometrySink, ID2D1PathGeometry1, D2D1_ARC_SEGMENT, D2D1_ARC_SIZE_SMALL, D2D1_SWEEP_DIRECTION_CLOCKWISE, D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE};
+use windows::Win32::Graphics::Direct2D::{ID2D1DCRenderTarget, ID2D1Factory1, ID2D1Geometry, ID2D1GeometrySink, ID2D1PathGeometry1, D2D1_ARC_SEGMENT, D2D1_ARC_SIZE_SMALL, D2D1_COMBINE_MODE_UNION, D2D1_ROUNDED_RECT, D2D1_SWEEP_DIRECTION_CLOCKWISE, D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE};
 
 #[allow(clippy::too_many_arguments)]
 unsafe fn emit_top_seam_transition(
@@ -587,6 +588,23 @@ pub fn build_unified_menu_geometry(
     }
 }
 
+unsafe fn union_geometries(
+    d2d_factory: &ID2D1Factory1,
+    a: &ID2D1Geometry,
+    b: &ID2D1Geometry,
+) -> Option<ID2D1Geometry> {
+    let out = d2d_factory.CreatePathGeometry().ok()?;
+    let sink = out.Open().ok()?;
+    if a.CombineWithGeometry(b, D2D1_COMBINE_MODE_UNION, None, 0.25, &sink)
+        .is_ok()
+        && sink.Close().is_ok()
+    {
+        Some(out.into())
+    } else {
+        None
+    }
+}
+
 /// Draws 3-pass ambient shadows behind a fused cascading menu silhouette.
 #[allow(clippy::too_many_arguments)]
 pub unsafe fn draw_unified_shadows(
@@ -602,6 +620,7 @@ pub unsafe fn draw_unified_shadows(
 ) {
     let max_w = win_w as f32;
     let max_h = win_h as f32;
+    let r_c = PANEL_RADIUS_DIP * s;
     let shadow_layers = if light_glass {
         [(7.5 * s, 0.022), (4.5 * s, 0.036), (2.0 * s, 0.058)]
     } else {
@@ -642,19 +661,71 @@ pub unsafe fn draw_unified_shadows(
             )
         });
 
-        if let (Ok(geo), Ok(sh_brush)) = (
-            build_unified_menu_geometry(d2d_factory, sh_primary, sh_sub, open_left, s),
-            rt.CreateSolidColorBrush(
-                &D2D1_COLOR_F {
-                    r: 0.0,
-                    g: 0.0,
-                    b: 0.0,
-                    a: alpha,
-                },
-                None,
-            ),
-        ) {
-            rt.FillGeometry(&geo, &sh_brush, None);
+        let Ok(sh_brush) = rt.CreateSolidColorBrush(
+            &D2D1_COLOR_F {
+                r: 0.0,
+                g: 0.0,
+                b: 0.0,
+                a: alpha,
+            },
+            None,
+        ) else {
+            continue;
+        };
+
+        let Some(base_path) =
+            build_unified_menu_geometry(d2d_factory, sh_primary, sh_sub, open_left, s).ok()
+        else {
+            continue;
+        };
+        let mut final_geo: ID2D1Geometry = base_path.into();
+
+        // Union full 4-sided expanded card rounded rects into the fused seam shadow so exposed
+        // seam-side edges keep uninterrupted ambient blur during submenu bud/expand/collapse.
+        if let Some(sr) = sub_rect {
+            let sh_primary_full = RectF::new(
+                (primary_rect.left - side_exp).max(0.0),
+                (primary_rect.top - top_exp).max(0.0),
+                (primary_rect.right + side_exp).min(max_w),
+                (primary_rect.bottom + bot_exp).min(max_h),
+            );
+            let eff_p = r_c
+                .min((sh_primary_full.height() * 0.45).max(4.0 * s))
+                .min((sh_primary_full.width() * 0.45).max(4.0 * s));
+            let pri_rr = D2D1_ROUNDED_RECT {
+                rect: d2d_rect(sh_primary_full),
+                radiusX: eff_p,
+                radiusY: eff_p,
+            };
+            if let Ok(pri_raw) = d2d_factory.CreateRoundedRectangleGeometry(&pri_rr) {
+                let pri_geo: ID2D1Geometry = pri_raw.into();
+                if let Some(merged) = union_geometries(d2d_factory, &final_geo, &pri_geo) {
+                    final_geo = merged;
+                }
+            }
+
+            let sh_sub_full = RectF::new(
+                (sr.left - side_exp).max(0.0),
+                (sr.top - top_exp).max(0.0),
+                (sr.right + side_exp).min(max_w),
+                (sr.bottom + bot_exp).min(max_h),
+            );
+            let eff_s = r_c
+                .min((sh_sub_full.height() * 0.45).max(4.0 * s))
+                .min((sh_sub_full.width() * 0.45).max(4.0 * s));
+            let sub_rr = D2D1_ROUNDED_RECT {
+                rect: d2d_rect(sh_sub_full),
+                radiusX: eff_s,
+                radiusY: eff_s,
+            };
+            if let Ok(sub_raw) = d2d_factory.CreateRoundedRectangleGeometry(&sub_rr) {
+                let sub_geo: ID2D1Geometry = sub_raw.into();
+                if let Some(merged) = union_geometries(d2d_factory, &final_geo, &sub_geo) {
+                    final_geo = merged;
+                }
+            }
         }
+
+        rt.FillGeometry(&final_geo, &sh_brush, None);
     }
 }

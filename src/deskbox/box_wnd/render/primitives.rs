@@ -8,8 +8,7 @@ use windows::Win32::Graphics::Direct2D::Common::{
 };
 use windows::Win32::Graphics::Direct2D::{
     D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP, D2D1_GAMMA_2_2,
-    D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_ROUNDED_RECT, ID2D1DCRenderTarget,
-    ID2D1RenderTarget,
+    D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_ROUNDED_RECT, ID2D1RenderTarget,
 };
 
 pub(super) unsafe fn fill_grad(
@@ -49,7 +48,7 @@ pub(super) unsafe fn fill_grad_rounded(
 }
 
 pub(super) unsafe fn draw_padlock_icon(
-    rt: &ID2D1DCRenderTarget,
+    rt: &ID2D1RenderTarget,
     cx: f32,
     cy: f32,
     locked: bool,
@@ -116,7 +115,7 @@ pub(super) unsafe fn draw_padlock_icon(
     );
 }
 
-pub(super) unsafe fn draw_icon_btn_hover(rt: &ID2D1DCRenderTarget, rect: RectF, s: f32, light_glass: bool) {
+pub(super) unsafe fn draw_icon_btn_hover(rt: &ID2D1RenderTarget, rect: RectF, s: f32, light_glass: bool) {
     let fill = if light_glass {
         D2D1_COLOR_F {
             r: 0.0,

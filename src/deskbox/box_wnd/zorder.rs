@@ -1,8 +1,6 @@
 //! Desktop Z-order maintenance, Win+D raised-desktop promotion, and Composition GPU backdrop blur sync.
 
-use super::{
-    BoxInner, EDGE_ANIM_DUR_S, TIMER_BOX_ANIM_ID, TIMER_HOVER_COLLAPSE_ID, TIMER_HOVER_MENU_ID,
-};
+use super::{BoxInner, EDGE_ANIM_DUR_S, TIMER_HOVER_COLLAPSE_ID, TIMER_HOVER_MENU_ID};
 use crate::deskbox::desktop::{
     find_desktop_defview_host, is_window_cloaked, probe_desktop_zorder, DesktopZOrderScan,
 };
@@ -223,8 +221,8 @@ impl BoxInner {
                 }
                 self.scroll_animating = false;
                 self.header_opacity_animating = false;
-                self.clear_anim_body_cache();
-                self.high_res_timer = None;
+                self.stop_anim_timer();
+                self.purge_transient_caches();
                 self.cancel_inline_rename();
                 if self.box_menu.open_kind_for(self.hwnd).is_some() {
                     self.box_menu.hide();
@@ -236,7 +234,6 @@ impl BoxInner {
                 self.hide_blur_layer();
                 unsafe {
                     let _ = KillTimer(self.hwnd, TIMER_HOVER_COLLAPSE_ID);
-                    let _ = KillTimer(self.hwnd, TIMER_BOX_ANIM_ID);
                     let _ = KillTimer(self.hwnd, TIMER_HOVER_MENU_ID);
                     if IsWindowVisible(self.hwnd).as_bool() {
                         let _ = ShowWindow(self.hwnd, SW_HIDE);

@@ -1,8 +1,8 @@
 //! Core DeskBox window state, UI metadata helpers, layout query, and DirectWrite format cache.
 
 use super::{
-    BoxContextMenu, BoxMenuContext, BoxMenuKind, BoxTooltip, TIMER_BOX_ANIM_ID,
-    TIMER_HOVER_COLLAPSE_ID, TIMER_HOVER_MENU_ID, TIMER_TOOLTIP_ID,
+    BoxContextMenu, BoxMenuContext, BoxMenuKind, BoxTooltip, TIMER_HOVER_COLLAPSE_ID,
+    TIMER_HOVER_MENU_ID, TIMER_TOOLTIP_ID, WM_APP_DESKBOX_VSYNC_TICK,
 };
 use crate::deskbox::config::{
     folder_portal_display_name, BoxKind, BoxViewMode, DeskBoxSpec, NoteDensity,
@@ -19,14 +19,14 @@ use crate::deskbox::snap::{BoxRectPx, ChainBoxNode, DockEdge};
 use crate::deskbox::snap_overlay::SnapGuideOverlay;
 use crate::deskbox::watcher::FolderWatcher;
 use crate::ui::glass::{
-    create_dc_render_target, create_text_format, CompositionEngine, LayeredSurface, PopupNoiseCache,
+    create_dc_render_target, create_text_format, is_device_lost_error, vsync_unsubscribe,
+    CompositionEngine, GpuContext, GpuWindowSurface, LayeredSurface, PopupNoiseCache,
 };
 use crate::ui::{GlassSurfaceStyle, RectF, Spring1D};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::rc::{Rc, Weak};
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use windows::core::w;
@@ -38,10 +38,10 @@ use windows::UI::Composition::Desktop::DesktopWindowTarget;
 use windows::UI::Composition::{
     CompositionBrush, CompositionRoundedRectangleGeometry, SpriteVisual, Visual,
 };
-use windows::Win32::Foundation::{D2DERR_RECREATE_TARGET, HWND, POINT, RECT};
+use windows::Win32::Foundation::{HWND, POINT, RECT};
 use windows::Win32::Graphics::Direct2D::{
     ID2D1Bitmap, ID2D1BitmapBrush, ID2D1DCRenderTarget, ID2D1Factory1, ID2D1Geometry, ID2D1Layer,
-    ID2D1StrokeStyle,
+    ID2D1RenderTarget, ID2D1StrokeStyle,
 };
 use windows::Win32::Graphics::DirectWrite::{
     IDWriteFactory, IDWriteTextFormat, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
@@ -50,7 +50,11 @@ use windows::Win32::Graphics::DirectWrite::{
 };
 use windows::Win32::Graphics::Gdi::HFONT;
 use windows::Win32::System::Ole::RevokeDragDrop;
-use windows::Win32::UI::WindowsAndMessaging::{KillTimer, ShowWindow, HCURSOR, SW_HIDE};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetWindowLongPtrW, KillTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, GWL_EXSTYLE,
+    HCURSOR, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE,
+    WS_EX_LAYERED, WS_EX_NOREDIRECTIONBITMAP,
+};
 
 #[derive(Clone, Debug)]
 pub(super) struct BoxDisplayItem {
@@ -64,36 +68,26 @@ pub(super) struct BoxDisplayItem {
     pub modified_secs: u64,
 }
 
-#[link(name = "winmm")]
-extern "system" {
-    fn timeBeginPeriod(uperiod: u32) -> u32;
-    fn timeEndPeriod(uperiod: u32) -> u32;
+/// Active rendering backend for a DeskBox window: pure GPU DirectComposition + DXGI SwapChain
+/// with automatic fallback to CPU `ID2D1DCRenderTarget` + `UpdateLayeredWindow`.
+pub(super) enum BoxRenderBackend {
+    Gpu(GpuWindowSurface),
+    Cpu {
+        dc_rt: ID2D1DCRenderTarget,
+        surface: LayeredSurface,
+    },
 }
 
-static HIGH_RES_TIMER_REFS: AtomicUsize = AtomicUsize::new(0);
-
-/// Scoped RAII guard that elevates Windows timer resolution to 1ms only while an interactive
-/// DeskBox animation is actively running, ensuring smooth ~120 FPS `WM_TIMER` ticks with zero
-/// idle battery impact.
-pub(super) struct HighResTimerGuard;
-
-impl HighResTimerGuard {
-    pub(super) fn acquire() -> Self {
-        if HIGH_RES_TIMER_REFS.fetch_add(1, Ordering::AcqRel) == 0 {
-            unsafe {
-                let _ = timeBeginPeriod(1);
-            }
+impl BoxRenderBackend {
+    pub(super) fn notify_external_bounds(&mut self, wx: i32, wy: i32, ww: i32, wh: i32) {
+        if let Self::Gpu(ref mut g) = self {
+            g.notify_bounds_changed(wx, wy, ww, wh);
         }
-        Self
     }
-}
 
-impl Drop for HighResTimerGuard {
-    fn drop(&mut self) {
-        if HIGH_RES_TIMER_REFS.fetch_sub(1, Ordering::AcqRel) == 1 {
-            unsafe {
-                let _ = timeEndPeriod(1);
-            }
+    pub(super) fn teardown(&mut self) {
+        if let Self::Gpu(ref mut g) = self {
+            g.teardown();
         }
     }
 }
@@ -250,6 +244,7 @@ pub(super) struct BoxInner {
     pub d2d_factory: ID2D1Factory1,
     pub dwrite_factory: IDWriteFactory,
     pub comp: Option<Rc<CompositionEngine>>,
+    pub gpu: Option<Rc<RefCell<GpuContext>>>,
     pub icon_service: Rc<RefCell<IconService>>,
     pub box_menu: Rc<BoxContextMenu>,
     pub box_tooltip: Rc<RefCell<BoxTooltip>>,
@@ -298,8 +293,8 @@ pub(super) struct BoxInner {
     pub icon_bitmaps: RtIconBitmaps,
     pub content_layer: ID2D1Layer,
     pub round_stroke: Option<ID2D1StrokeStyle>,
-    pub rt: ID2D1DCRenderTarget,
-    pub surface: LayeredSurface,
+    pub rt: ID2D1RenderTarget,
+    pub backend: BoxRenderBackend,
 
     pub cached_title_fmt: Option<(u32, IDWriteTextFormat)>,
     pub cached_edit_fmt: Option<(u32, IDWriteTextFormat)>,
@@ -341,7 +336,7 @@ pub(super) struct BoxInner {
     pub edge_animating: bool,
     pub suppress_edge_open_until_leave: bool,
     pub last_anim_tick: Instant,
-    pub high_res_timer: Option<HighResTimerGuard>,
+    pub vsync_active: bool,
     pub search_active: bool,
     pub search_query: String,
     pub scroll_y: f32,
@@ -407,13 +402,14 @@ impl BoxInner {
         self.suppress_hover_menu_btn = None;
         self.header_revealed_at = None;
         if !self.hwnd.is_invalid() {
+            vsync_unsubscribe(self.hwnd, WM_APP_DESKBOX_VSYNC_TICK);
             unsafe {
                 let _ = KillTimer(self.hwnd, TIMER_HOVER_COLLAPSE_ID);
-                let _ = KillTimer(self.hwnd, TIMER_BOX_ANIM_ID);
                 let _ = KillTimer(self.hwnd, TIMER_TOOLTIP_ID);
                 let _ = KillTimer(self.hwnd, TIMER_HOVER_MENU_ID);
             }
         }
+        self.vsync_active = false;
         if self.dnd_registered && !self.hwnd.is_invalid() {
             unsafe {
                 let _ = RevokeDragDrop(self.hwnd);
@@ -438,11 +434,19 @@ impl BoxInner {
         }
         self.comp_visual = None;
         self.icon_bitmaps.clear();
+        self.purge_transient_caches();
+        self.backend.teardown();
+    }
+
+    /// Releases recreatable offscreen D2D caches (chrome, animation body, silk, noise, text layouts)
+    /// when hidden by fullscreen suppression or session lock to keep idle RAM minimal.
+    pub(super) fn purge_transient_caches(&mut self) {
         self.silk_bmp = None;
         self.silk_brush = None;
+        self.last_silk_tick = None;
+        self.noise_cache.clear();
         self.clear_chrome_cache();
         self.clear_anim_body_cache();
-        self.high_res_timer = None;
         self.text_layout_cache.clear();
     }
 
@@ -888,25 +892,76 @@ impl BoxInner {
 
     pub(super) fn render(&mut self) -> windows::core::Result<()> {
         match self.render_once() {
-            Err(e) if e.code() == D2DERR_RECREATE_TARGET => {
-                self.silk_bmp = None;
-                self.silk_brush = None;
-                self.clear_chrome_cache();
-                self.clear_anim_body_cache();
-                self.text_layout_cache.clear();
-                self.noise_cache.clear();
+            Err(e) if is_device_lost_error(&e) => {
+                self.purge_transient_caches();
                 self.icon_bitmaps.clear();
                 self.shadow_geo_key = None;
                 self.cached_clip_geo = None;
                 self.cached_shadow_rings = [None, None, None];
-                self.last_silk_tick = None;
-                let new_rt = create_dc_render_target(&self.d2d_factory)?;
-                self.content_layer = unsafe { new_rt.CreateLayer(None)? };
-                self.rt = new_rt;
+                self.recreate_backend()?;
                 self.render_once()
             }
             res => res,
         }
+    }
+
+    fn recreate_backend(&mut self) -> windows::core::Result<()> {
+        let old_gpu_gen = match &self.backend {
+            BoxRenderBackend::Gpu(s) => Some(s.device_gen()),
+            BoxRenderBackend::Cpu { .. } => None,
+        };
+        let was_gpu = old_gpu_gen.is_some();
+        self.backend.teardown();
+
+        if was_gpu {
+            if let Some(ref gpu_rc) = self.gpu {
+                if old_gpu_gen == Some(gpu_rc.borrow().generation()) {
+                    let _ = gpu_rc.borrow_mut().recreate_device();
+                }
+                if let Ok(mut gpu_surf) =
+                    GpuWindowSurface::new(self.hwnd, Rc::clone(gpu_rc), self.win_w, self.win_h)
+                {
+                    let new_rt = gpu_surf.render_target();
+                    if let Ok(layer) = unsafe { new_rt.CreateLayer(None) } {
+                        gpu_surf.notify_bounds_changed(
+                            self.win_x, self.win_y, self.win_w, self.win_h,
+                        );
+                        self.content_layer = layer;
+                        self.rt = new_rt;
+                        self.backend = BoxRenderBackend::Gpu(gpu_surf);
+                        return Ok(());
+                    }
+                    gpu_surf.teardown();
+                }
+            }
+            // Fall back cleanly from GPU DirectComposition to CPU LayeredSurface if device lost permanently.
+            unsafe {
+                let ex = GetWindowLongPtrW(self.hwnd, GWL_EXSTYLE) as u32;
+                let next_ex = (ex & !WS_EX_NOREDIRECTIONBITMAP.0) | WS_EX_LAYERED.0;
+                SetWindowLongPtrW(self.hwnd, GWL_EXSTYLE, next_ex as isize);
+                let _ = SetWindowPos(
+                    self.hwnd,
+                    None,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                );
+            }
+        }
+
+        let new_dc_rt = create_dc_render_target(&self.d2d_factory)?;
+        let new_layer = unsafe { new_dc_rt.CreateLayer(None)? };
+        let new_surface = LayeredSurface::new()?;
+        let new_rt: ID2D1RenderTarget = new_dc_rt.clone().into();
+        self.content_layer = new_layer;
+        self.rt = new_rt;
+        self.backend = BoxRenderBackend::Cpu {
+            dc_rt: new_dc_rt,
+            surface: new_surface,
+        };
+        Ok(())
     }
 
     pub(super) fn marquee_rect_in_content(&self, content_rect: RectF) -> Option<RectF> {

@@ -1239,6 +1239,56 @@ pub fn resolve_box_window_geometry(
     (cx, cy, cw, ch, wx, wy, ww, wh, info)
 }
 
+/// Computes the deterministic monitor-topology fingerprint using physical `rcMonitor` dimensions
+/// and effective DPI (insensitive to taskbar height/auto-hide changes).
+pub fn current_monitor_topology_key() -> String {
+    unsafe extern "system" fn enum_proc(
+        mon: HMONITOR,
+        _hdc: HDC,
+        _rect: *mut RECT,
+        lparam: LPARAM,
+    ) -> BOOL {
+        let list = &mut *(lparam.0 as *mut Vec<super::config::MonitorTopologyEntry>);
+        let mut mi = MONITORINFOEXW::default();
+        mi.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+        if GetMonitorInfoW(mon, (&mut mi as *mut MONITORINFOEXW).cast()).as_bool() {
+            let end = mi
+                .szDevice
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(mi.szDevice.len());
+            let mut dpi_x = 96u32;
+            let mut dpi_y = 96u32;
+            let dpi = if GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y).is_ok()
+                && dpi_x >= 96
+            {
+                dpi_x
+            } else {
+                96
+            };
+            let rc = mi.monitorInfo.rcMonitor;
+            list.push(super::config::MonitorTopologyEntry {
+                monitor_id: String::from_utf16_lossy(&mi.szDevice[..end]),
+                width_px: (rc.right - rc.left).abs(),
+                height_px: (rc.bottom - rc.top).abs(),
+                dpi,
+            });
+        }
+        BOOL(1)
+    }
+
+    let mut entries = Vec::new();
+    unsafe {
+        let _ = EnumDisplayMonitors(
+            None,
+            None,
+            Some(enum_proc),
+            LPARAM(&mut entries as *mut Vec<super::config::MonitorTopologyEntry> as isize),
+        );
+    }
+    super::config::compute_monitor_topology_key(&entries)
+}
+
 fn enumerate_monitors() -> Vec<MonitorWorkInfo> {
     unsafe extern "system" fn enum_proc(
         mon: HMONITOR,

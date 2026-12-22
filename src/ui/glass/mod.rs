@@ -2,13 +2,17 @@ mod backdrop;
 mod composition;
 mod contour;
 mod controls;
+mod gpu;
 mod surface_fx;
+mod vsync;
 
 pub use backdrop::*;
 pub use composition::CompositionEngine;
 pub use contour::*;
 pub use controls::*;
+pub use gpu::{is_device_lost_error, GpuContext, GpuWindowSurface};
 pub use surface_fx::*;
+pub use vsync::{vsync_ack, vsync_subscribe, vsync_unsubscribe};
 
 use crate::color::Rgb;
 use crate::ui::RectF;

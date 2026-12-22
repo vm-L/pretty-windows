@@ -1,9 +1,9 @@
 //! Collapse/hover spring physics, auto-hide header fade, edge drawer slide, and halo color animation.
 
 use super::{
-    BoxInner, HighResTimerGuard, HoverTarget, BOX_ANIM_INTERVAL_MS, COLLAPSE_EXPAND_DAMPING,
-    COLLAPSE_EXPAND_STIFFNESS, COLLAPSE_RETRACT_DAMPING, COLLAPSE_RETRACT_STIFFNESS,
-    EDGE_ANIM_DUR_S, TIMER_BOX_ANIM_ID, TIMER_HOVER_COLLAPSE_ID,
+    BoxInner, HoverTarget, COLLAPSE_EXPAND_DAMPING, COLLAPSE_EXPAND_STIFFNESS,
+    COLLAPSE_RETRACT_DAMPING, COLLAPSE_RETRACT_STIFFNESS, EDGE_ANIM_DUR_S, TIMER_HOVER_COLLAPSE_ID,
+    WM_APP_DESKBOX_VSYNC_TICK,
 };
 use super::zorder::{backdrop_blur_params, update_rounded_visual_clip};
 use crate::color::NEUTRAL_BACKDROP_FALLBACK;
@@ -16,6 +16,7 @@ use crate::deskbox::snap::{
     compute_edge_drawer_window_bounds, detect_dock_edge, resolve_elastic_auto_fit_resize, BoxRectPx,
 };
 use crate::system::resolve_unified_accent;
+use crate::ui::glass::{vsync_subscribe, vsync_unsubscribe};
 use crate::ui::{compute_halo_pair, ease_out_cubic, Spring1D, PANEL_RADIUS_DIP, SHADOW_PAD_DIP};
 use std::time::Instant;
 use windows::Foundation::Numerics::Vector2;
@@ -23,8 +24,8 @@ use windows::Win32::Foundation::POINT;
 use windows::Win32::Graphics::Gdi::ScreenToClient;
 use windows::Win32::UI::WindowsAndMessaging::{
     BeginDeferWindowPos, DeferWindowPos, EndDeferWindowPos, GetCursorPos, GetWindow,
-    GetWindowLongPtrW, IsWindowVisible, KillTimer, SetTimer, SetWindowPos, GWL_EXSTYLE,
-    GW_HWNDNEXT, SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_NOSENDCHANGING, SWP_NOSIZE, SWP_NOZORDER,
+    GetWindowLongPtrW, IsWindowVisible, KillTimer, SetWindowPos, GWL_EXSTYLE, GW_HWNDNEXT,
+    SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_NOSENDCHANGING, SWP_NOSIZE, SWP_NOZORDER,
     WS_EX_TOPMOST,
 };
 
@@ -42,13 +43,20 @@ impl BoxInner {
 
     pub(super) fn start_anim_timer(&mut self) {
         crate::ui::notify_interactive_anim_frame();
-        self.last_anim_tick = Instant::now();
+        if !self.vsync_active {
+            self.last_anim_tick = Instant::now();
+            self.vsync_active = true;
+        }
         if !self.hwnd.is_invalid() {
-            if self.high_res_timer.is_none() {
-                self.high_res_timer = Some(HighResTimerGuard::acquire());
-            }
-            unsafe {
-                SetTimer(self.hwnd, TIMER_BOX_ANIM_ID, BOX_ANIM_INTERVAL_MS, None);
+            vsync_subscribe(self.hwnd, WM_APP_DESKBOX_VSYNC_TICK);
+        }
+    }
+
+    pub(super) fn stop_anim_timer(&mut self) {
+        if self.vsync_active {
+            self.vsync_active = false;
+            if !self.hwnd.is_invalid() {
+                vsync_unsubscribe(self.hwnd, WM_APP_DESKBOX_VSYNC_TICK);
             }
         }
     }
@@ -188,6 +196,7 @@ impl BoxInner {
                     SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOSENDCHANGING,
                 );
             }
+            self.backend.notify_external_bounds(self.win_x, self.win_y, self.win_w, self.win_h);
             self.sync_blur_layer();
             self.register_peer_rect();
         }
@@ -455,6 +464,7 @@ impl BoxInner {
                     .is_ok()
             };
             if batched {
+                self.backend.notify_external_bounds(wx, wy, ww, wh);
                 self.blur_hwnd_bounds = Some((card_x, card_y, card_w, card_h));
                 return;
             }
@@ -471,6 +481,7 @@ impl BoxInner {
                 SWP_NOZORDER | SWP_NOACTIVATE,
             );
         }
+        self.backend.notify_external_bounds(wx, wy, ww, wh);
         self.sync_blur_layer();
     }
 
@@ -574,6 +585,7 @@ impl BoxInner {
         }
         self.collapse_height_spring = Spring1D::still(self.collapse_anim_to_h);
         self.collapse_animating = false;
+        self.clear_anim_body_cache();
         let layout = self.current_layout();
         self.win_w = layout.win_w;
         self.win_h = layout.win_h;
@@ -588,6 +600,7 @@ impl BoxInner {
                 SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOSENDCHANGING,
             );
         }
+        self.backend.notify_external_bounds(self.win_x, self.win_y, self.win_w, self.win_h);
         self.sync_blur_layer();
         self.register_peer_rect();
     }
@@ -606,11 +619,10 @@ impl BoxInner {
             let settled = self.step_collapse_spring_once(dt);
             if settled {
                 self.collapse_animating = false;
+                self.clear_anim_body_cache();
                 let layout = self.current_layout();
                 self.win_w = layout.win_w;
                 self.win_h = layout.win_h;
-                // `need_render = true` immediately calls `self.render()` -> `UpdateLayeredWindow`,
-                // which atomically commits the settled `(win_w, win_h)` without an extra synchronous `SetWindowPos`.
                 self.register_peer_rect();
             }
             self.sync_blur_layer();
@@ -682,11 +694,8 @@ impl BoxInner {
             || self.header_opacity_animating;
         if still_animating {
             crate::ui::notify_interactive_anim_frame();
-        } else if !self.hwnd.is_invalid() {
-            self.high_res_timer = None;
-            unsafe {
-                let _ = KillTimer(self.hwnd, TIMER_BOX_ANIM_ID);
-            }
+        } else {
+            self.stop_anim_timer();
         }
         if need_render {
             let _ = self.render();

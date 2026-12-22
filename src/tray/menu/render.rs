@@ -5,13 +5,13 @@ use crate::deskbox::DeskBoxTrayAction;
 use crate::file_searcher::FileSearcherTrayAction;
 use crate::ui::glass::{
     build_unified_menu_geometry, create_dc_render_target, create_text_format, d2d_rect,
-    danger_text_color, draw_divider, draw_geometry_rim, draw_glass_interior, draw_row_highlight,
-    draw_text_in_rect, draw_unified_shadows, identity_matrix, measure_text_width,
-    muted_text_color, primary_text_color,
+    danger_text_color, draw_divider, draw_geometry_rim, draw_glass_interior_with_grad_ref,
+    draw_row_highlight, draw_text_in_rect, draw_unified_shadows, identity_matrix,
+    measure_text_width, muted_text_color, primary_text_color,
 };
 use crate::ui::{
     ease_out_cubic, ease_retract, popup_glass_recipe, rgb_luma, row_stagger_dy,
-    window_master_alpha, GlassSurfaceStyle, PopupAnimPhase, RectF,
+    window_master_alpha, GlassSurfaceStyle, PopupAnimPhase, RectF, SHADOW_PAD_DIP,
 };
 use std::mem::ManuallyDrop;
 use windows::Foundation::Numerics::Matrix3x2;
@@ -153,9 +153,19 @@ impl TrayMenuInner {
                 };
                 self.rt.PushLayer(&outer_params, &self.layer);
 
-                draw_glass_interior(
+                // Anchor frost-veil & diagonal sheen to the fixed full-menu envelope so expanding
+                // or switching cascading submenus never shifts brightness across the primary card.
+                let pad = SHADOW_PAD_DIP * s;
+                let glass_grad_ref = RectF::new(
+                    pad,
+                    pad,
+                    (self.win_w as f32 - pad).max(pad + 1.0),
+                    (self.win_h as f32 - pad).max(pad + 1.0),
+                );
+                draw_glass_interior_with_grad_ref(
                     &self.rt,
                     union_bounds,
+                    glass_grad_ref,
                     self.win_w,
                     self.win_h,
                     self.backdrop_bmp.as_ref(),

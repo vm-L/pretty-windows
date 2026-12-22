@@ -18,7 +18,8 @@ use super::shell_ops::{
 use crate::system::{open_containing_folder_deelevated_async, open_path_deelevated_async};
 use crate::ui::floating::layout::{center_in_rect, ScreenRect, FLOATING_CARD_RADIUS_DIP};
 use crate::ui::floating::{monitor_work_and_dpi_at_cursor, FloatingSurface, FloatingTooltip};
-use crate::ui::{POPUP_ANIM_INTERVAL_MS, POPUP_FLOW_INTERVAL_MS};
+use crate::ui::glass::{vsync_ack, vsync_subscribe, vsync_unsubscribe};
+use crate::ui::{POPUP_FLOW_INTERVAL_MS};
 use render::{draw_search_window_content, SearchRenderState};
 use std::cell::RefCell;
 use std::mem::size_of;
@@ -70,6 +71,8 @@ const TIMER_TOAST: usize = 3;
 pub const WM_APP_FS_PREVIEW_READY: u32 = WM_APP + 72;
 /// `WM_APP + 75`: async background search results ready on UI thread.
 pub const WM_APP_FS_SEARCH_READY: u32 = WM_APP + 75;
+/// `WM_APP + 77`: DWM VSync tick for open/close spring animation.
+const WM_APP_FS_VSYNC_TICK: u32 = WM_APP + 77;
 
 static SEARCH_CLASS_ONCE: std::sync::Once = std::sync::Once::new();
 
@@ -81,10 +84,32 @@ fn lparam_xy(lparam: LPARAM) -> (f32, f32) {
 }
 
 #[inline]
-fn sync_anim_timer(hwnd: HWND, surface: &FloatingSurface, current_ms: &mut u32) {
-    let desired = if surface.needs_fast_tick() {
-        POPUP_ANIM_INTERVAL_MS
-    } else if surface.needs_silk_tick() {
+fn sync_anim_timer(
+    hwnd: HWND,
+    surface: &FloatingSurface,
+    current_ms: &mut u32,
+    vsync_active: &mut bool,
+) {
+    if surface.needs_fast_tick() {
+        if *current_ms != 0 {
+            unsafe {
+                let _ = KillTimer(hwnd, TIMER_ANIM);
+            }
+            *current_ms = 0;
+        }
+        if !*vsync_active {
+            vsync_subscribe(hwnd, WM_APP_FS_VSYNC_TICK);
+            *vsync_active = true;
+        }
+        return;
+    }
+
+    if *vsync_active {
+        vsync_unsubscribe(hwnd, WM_APP_FS_VSYNC_TICK);
+        *vsync_active = false;
+    }
+
+    let desired = if surface.needs_silk_tick() {
         POPUP_FLOW_INTERVAL_MS
     } else {
         0
@@ -99,6 +124,66 @@ fn sync_anim_timer(hwnd: HWND, surface: &FloatingSurface, current_ms: &mut u32) 
             }
         }
         *current_ms = desired;
+    }
+}
+
+fn advance_search_anim(state_clone: &Rc<RefCell<SearchWndState>>) {
+    let mut hide_hwnds: Option<(HWND, Rc<RefCell<Option<FloatingTooltip>>>)> = None;
+    let mut refocus_eh: Option<HWND> = None;
+    if let Ok(mut st) = state_clone.try_borrow_mut() {
+        let hwnd = st.hwnd;
+        if st.surface.step_anim() {
+            st.visible = false;
+            if st.vsync_active {
+                vsync_unsubscribe(hwnd, WM_APP_FS_VSYNC_TICK);
+                st.vsync_active = false;
+            }
+            if st.timer_ms != 0 {
+                unsafe {
+                    let _ = KillTimer(hwnd, TIMER_ANIM);
+                }
+                st.timer_ms = 0;
+            }
+            unsafe {
+                let _ = KillTimer(hwnd, TIMER_CARET);
+                let _ = KillTimer(hwnd, TIMER_TOAST);
+            }
+            st.preview_bmp_cache = None;
+            st.surface.release_offscreen_caches();
+            hide_hwnds = Some((st.edit_hwnd, Rc::clone(&st.tooltip)));
+        } else if st.visible {
+            render_search_wnd(&mut st);
+            let mut t = st.timer_ms;
+            let mut v = st.vsync_active;
+            sync_anim_timer(hwnd, &st.surface, &mut t, &mut v);
+            st.timer_ms = t;
+            st.vsync_active = v;
+            if !st.surface.is_closing()
+                && !st.suppress_deactivate
+                && st
+                    .shown_at
+                    .is_some_and(|ts| ts.elapsed() < Duration::from_millis(150))
+            {
+                refocus_eh = Some(st.edit_hwnd);
+            }
+        }
+    }
+    if let Some((eh, tt)) = hide_hwnds {
+        apply_tooltip_action(&tt, TooltipAction::Hide);
+        unsafe {
+            let _ = ShowWindow(eh, SW_HIDE);
+            if let Ok(st) = state_clone.try_borrow() {
+                let _ = ShowWindow(st.hwnd, SW_HIDE);
+            }
+        }
+    } else if let Some(eh) = refocus_eh {
+        unsafe {
+            if GetFocus() != eh {
+                if let Ok(st) = state_clone.try_borrow() {
+                    force_foreground_and_focus(st.hwnd, eh);
+                }
+            }
+        }
     }
 }
 
@@ -149,6 +234,7 @@ struct SearchWndState {
     win_y: i32,
     layout: SearchWindowLayout,
     timer_ms: u32,
+    vsync_active: bool,
 
     query_text: String,
     caret_utf16: usize,
@@ -250,6 +336,7 @@ impl SearchWindow {
                 win_y: 0,
                 layout: SearchWindowLayout::compute(96, 0, 0, false, false),
                 timer_ms: 0,
+                vsync_active: false,
                 query_text: String::new(),
                 caret_utf16: 0,
                 sel_start_utf16: 0,
@@ -443,8 +530,10 @@ impl SearchWindow {
             st.shown_at = Some(Instant::now());
             render_search_wnd(&mut st);
             let mut t = st.timer_ms;
-            sync_anim_timer(hwnd, &st.surface, &mut t);
+            let mut v = st.vsync_active;
+            sync_anim_timer(hwnd, &st.surface, &mut t, &mut v);
             st.timer_ms = t;
+            st.vsync_active = v;
             unsafe {
                 let _ = SetTimer(hwnd, TIMER_CARET, 530, None);
             }
@@ -499,8 +588,10 @@ impl SearchWindow {
             st.surface.capture_backdrop(wx, wy, w, h, hwnd);
             render_search_wnd(&mut st);
             let mut t = st.timer_ms;
-            sync_anim_timer(hwnd, &st.surface, &mut t);
+            let mut v = st.vsync_active;
+            sync_anim_timer(hwnd, &st.surface, &mut t, &mut v);
             st.timer_ms = t;
+            st.vsync_active = v;
         }
     }
 }
@@ -584,8 +675,10 @@ fn begin_close_locked(st: &mut SearchWndState) {
     st.surface.begin_close();
     let hwnd = st.hwnd;
     let mut t = st.timer_ms;
-    sync_anim_timer(hwnd, &st.surface, &mut t);
+    let mut v = st.vsync_active;
+    sync_anim_timer(hwnd, &st.surface, &mut t, &mut v);
     st.timer_ms = t;
+    st.vsync_active = v;
     unsafe {
         let _ = KillTimer(hwnd, TIMER_CARET);
     }
@@ -1574,42 +1667,14 @@ unsafe extern "system" fn search_wnd_proc(
             }
             LRESULT(0)
         }
+        WM_APP_FS_VSYNC_TICK => {
+            vsync_ack(hwnd, WM_APP_FS_VSYNC_TICK);
+            advance_search_anim(&state_clone);
+            LRESULT(0)
+        }
         WM_TIMER => {
             if wparam.0 == TIMER_ANIM {
-                let mut hide_hwnds: Option<(HWND, Rc<RefCell<Option<FloatingTooltip>>>)> = None;
-                let mut refocus_eh: Option<HWND> = None;
-                if let Ok(mut st) = state_clone.try_borrow_mut() {
-                    if st.surface.step_anim() {
-                        st.visible = false;
-                        if st.timer_ms != 0 {
-                            let _ = KillTimer(hwnd, TIMER_ANIM);
-                            st.timer_ms = 0;
-                        }
-                        let _ = KillTimer(hwnd, TIMER_CARET);
-                        let _ = KillTimer(hwnd, TIMER_TOAST);
-                        hide_hwnds = Some((st.edit_hwnd, Rc::clone(&st.tooltip)));
-                    } else if st.visible {
-                        render_search_wnd(&mut st);
-                        let mut t = st.timer_ms;
-                        sync_anim_timer(hwnd, &st.surface, &mut t);
-                        st.timer_ms = t;
-                        if !st.surface.is_closing()
-                            && !st.suppress_deactivate
-                            && st.shown_at.is_some_and(|ts| ts.elapsed() < Duration::from_millis(150))
-                        {
-                            refocus_eh = Some(st.edit_hwnd);
-                        }
-                    }
-                }
-                if let Some((eh, tt)) = hide_hwnds {
-                    apply_tooltip_action(&tt, TooltipAction::Hide);
-                    let _ = ShowWindow(eh, SW_HIDE);
-                    let _ = ShowWindow(hwnd, SW_HIDE);
-                } else if let Some(eh) = refocus_eh {
-                    if GetFocus() != eh {
-                        force_foreground_and_focus(hwnd, eh);
-                    }
-                }
+                advance_search_anim(&state_clone);
             } else if wparam.0 == TIMER_CARET {
                 if let Ok(mut st) = state_clone.try_borrow_mut() {
                     if st.visible && !st.surface.is_closing() {
@@ -1987,6 +2052,7 @@ unsafe extern "system" fn search_wnd_proc(
             LRESULT(0)
         }
         WM_DESTROY => {
+            vsync_unsubscribe(hwnd, WM_APP_FS_VSYNC_TICK);
             let _ = KillTimer(hwnd, TIMER_ANIM);
             let _ = KillTimer(hwnd, TIMER_CARET);
             let _ = KillTimer(hwnd, TIMER_TOAST);

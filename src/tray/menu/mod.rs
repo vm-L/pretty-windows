@@ -12,7 +12,7 @@ use crate::color::{Rgb, NEUTRAL_BACKDROP_FALLBACK};
 use crate::deskbox::BoxViewMode;
 use crate::system::{resolve_unified_accent, visible_transient_overlay_rects};
 use crate::taskbar::TaskbarStyle;
-use crate::ui::glass::{capture_blurred_desktop_backdrop_excluding, create_dc_render_target, create_round_cap_stroke, create_text_format, update_silk_bitmap, LayeredSurface, PopupNoiseCache};
+use crate::ui::glass::{capture_blurred_desktop_backdrop_excluding, create_dc_render_target, create_round_cap_stroke, create_text_format, update_silk_bitmap, vsync_subscribe, vsync_unsubscribe, LayeredSurface, PopupNoiseCache};
 use crate::ui::{animated_closing_sub_rect, clamp_sub_spring_rect, compute_halo_pair, ease_retract, popup_glass_recipe, sub_bud_start_rect, GlassSurfaceStyle, PopupAnimPhase, RectF, Spring1D, CLOSE_ANIM_DUR_S, OPEN_SPRING_DAMPING, OPEN_SPRING_STIFFNESS, PANEL_RADIUS_DIP, POPUP_ANIM_INTERVAL_MS, POPUP_FLOW_INTERVAL_MS, POPUP_REOPEN_DEBOUNCE_MS, SHADOW_PAD_DIP, SILK_H, SILK_W, STEP_MENISCUS_DIP, SUB_WIDTH_DAMPING, SUB_WIDTH_STIFFNESS};
 use std::cell::RefCell;
 use std::mem::size_of;
@@ -35,6 +35,7 @@ pub const WM_APP_TRAY_SET_TASKBAR_STYLE: u32 = WM_APP + 26;
 pub const WM_APP_TRAY_TOGGLE_MONITORBAR: u32 = WM_APP + 27;
 pub const WM_APP_TRAY_DESKBOX_ACTION: u32 = WM_APP + 30;
 pub const WM_APP_TRAY_FILESEARCHER_ACTION: u32 = WM_APP + 31;
+pub const WM_APP_TRAY_MENU_VSYNC: u32 = WM_APP + 33;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub struct DeskBoxMenuState {
@@ -133,6 +134,7 @@ struct TrayMenuInner {
     shell_focus_reclaims: u8,
     close_by_deactivate_at: Option<Instant>,
     timer_interval_ms: u32,
+    vsync_active: bool,
     cached_fmt: Option<(u32, IDWriteTextFormat)>,
     arrow_cursor: HCURSOR,
 }
@@ -232,6 +234,7 @@ impl TrayMenu {
                 shell_focus_reclaims: 0,
                 close_by_deactivate_at: None,
                 timer_interval_ms: 0,
+                vsync_active: false,
                 cached_fmt: None,
                 arrow_cursor,
             }));
@@ -566,11 +569,18 @@ impl TrayMenuInner {
     }
 
     pub(super) fn reset_transient_state(&mut self) {
+        if self.vsync_active {
+            self.vsync_active = false;
+            vsync_unsubscribe(self.hwnd, WM_APP_TRAY_MENU_VSYNC);
+        }
         unsafe {
             let _ = KillTimer(self.hwnd, TIMER_MENU_FLOW_ID);
         }
         self.timer_interval_ms = 0;
         self.backdrop_bmp = None;
+        self.silk_bmp = None;
+        self.noise_cache.clear();
+        self.surface.release_bitmap();
         self.halo_colors_ready = false;
         self.last_silk_tick = None;
         self.anim_phase = PopupAnimPhase::Open;
@@ -590,12 +600,13 @@ impl TrayMenuInner {
     }
 
     pub(super) fn sync_timer_rate(&mut self) {
-        let desired = if matches!(
+        let want_vsync = matches!(
             self.anim_phase,
             PopupAnimPhase::Opening | PopupAnimPhase::Closing
-        ) || self.submenu_animating()
-        {
-            POPUP_ANIM_INTERVAL_MS
+        ) || self.submenu_animating();
+
+        let desired = if want_vsync {
+            0
         } else {
             let recipe = popup_glass_recipe(
                 GlassSurfaceStyle::from(self.taskbar_style),
@@ -608,9 +619,20 @@ impl TrayMenuInner {
                 0
             }
         };
-        if desired == POPUP_ANIM_INTERVAL_MS {
+
+        if want_vsync {
             crate::ui::notify_interactive_anim_frame();
+            if !self.vsync_active {
+                self.vsync_active = true;
+                self.last_flow_tick = Instant::now();
+                vsync_subscribe(self.hwnd, WM_APP_TRAY_MENU_VSYNC);
+            }
+        } else if self.vsync_active {
+            self.vsync_active = false;
+            vsync_unsubscribe(self.hwnd, WM_APP_TRAY_MENU_VSYNC);
         }
+
+        let _ = POPUP_ANIM_INTERVAL_MS;
         if self.timer_interval_ms != desired {
             unsafe {
                 if desired == 0 {

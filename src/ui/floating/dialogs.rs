@@ -11,9 +11,9 @@ use super::surface::{
 };
 use crate::ui::glass::{
     create_text_format, d2d_color_rgb, d2d_rect, danger_text_color, draw_text_in_rect,
-    muted_text_color, primary_text_color,
+    muted_text_color, primary_text_color, vsync_ack, vsync_subscribe, vsync_unsubscribe,
 };
-use crate::ui::{RectF, POPUP_ANIM_INTERVAL_MS, POPUP_FLOW_INTERVAL_MS};
+use crate::ui::{RectF, POPUP_FLOW_INTERVAL_MS};
 use std::cell::RefCell;
 use std::mem::size_of;
 use std::rc::Rc;
@@ -35,12 +35,13 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetWindowLongPtrW, IsWindowVisible, KillTimer,
     LoadCursorW, RegisterClassExW, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos,
     ShowWindow, GWLP_USERDATA, HTTRANSPARENT, HWND_TOPMOST, IDC_ARROW, SWP_SHOWWINDOW, SW_HIDE,
-    WA_INACTIVE, WM_ACTIVATE, WM_CHAR, WM_DESTROY, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MOUSEMOVE, WM_NCHITTEST, WM_NCDESTROY, WM_SETCURSOR, WM_SYSCHAR, WM_SYSKEYDOWN, WM_TIMER,
-    WNDCLASSEXW, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    WA_INACTIVE, WM_ACTIVATE, WM_APP, WM_CHAR, WM_DESTROY, WM_KEYDOWN, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCHITTEST, WM_NCDESTROY, WM_SETCURSOR, WM_SYSCHAR,
+    WM_SYSKEYDOWN, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 const WM_MOUSELEAVE_MSG: u32 = 0x02A3;
+const WM_APP_DIALOG_VSYNC_TICK: u32 = WM_APP + 100;
 
 const TIMER_ANIM: usize = 1;
 const CONFIRM_CLASS: PCWSTR = w!("PrettyWindowsFloatingConfirmWnd");
@@ -59,10 +60,32 @@ fn lparam_xy(lparam: LPARAM) -> (f32, f32) {
 }
 
 #[inline]
-fn sync_timer(hwnd: HWND, surface: &FloatingSurface, current_ms: &mut u32) {
-    let desired = if surface.needs_fast_tick() {
-        POPUP_ANIM_INTERVAL_MS
-    } else if surface.needs_silk_tick() {
+fn sync_timer(
+    hwnd: HWND,
+    surface: &FloatingSurface,
+    current_ms: &mut u32,
+    vsync_active: &mut bool,
+) {
+    if surface.needs_fast_tick() {
+        if *current_ms != 0 {
+            unsafe {
+                let _ = KillTimer(hwnd, TIMER_ANIM);
+            }
+            *current_ms = 0;
+        }
+        if !*vsync_active {
+            vsync_subscribe(hwnd, WM_APP_DIALOG_VSYNC_TICK);
+            *vsync_active = true;
+        }
+        return;
+    }
+
+    if *vsync_active {
+        vsync_unsubscribe(hwnd, WM_APP_DIALOG_VSYNC_TICK);
+        *vsync_active = false;
+    }
+
+    let desired = if surface.needs_silk_tick() {
         POPUP_FLOW_INTERVAL_MS
     } else {
         0
@@ -120,6 +143,7 @@ struct ConfirmState {
     win_y: i32,
     dpi: u32,
     timer_ms: u32,
+    vsync_active: bool,
     visible: bool,
     hover_confirm: bool,
     hover_cancel: bool,
@@ -169,6 +193,7 @@ impl ConfirmDialog {
                 win_y: 0,
                 dpi: 96,
                 timer_ms: 0,
+                vsync_active: false,
                 visible: false,
                 hover_confirm: false,
                 hover_cancel: false,
@@ -261,8 +286,10 @@ impl ConfirmDialog {
         st.visible = true;
         render_confirm(&mut st);
         let mut t = st.timer_ms;
-        sync_timer(hwnd, &st.surface, &mut t);
+        let mut v = st.vsync_active;
+        sync_timer(hwnd, &st.surface, &mut t, &mut v);
         st.timer_ms = t;
+        st.vsync_active = v;
         drop(st);
 
         unsafe {
@@ -278,8 +305,10 @@ impl ConfirmDialog {
                 st.surface.begin_close();
                 let hwnd = st.hwnd;
                 let mut t = st.timer_ms;
-                sync_timer(hwnd, &st.surface, &mut t);
+                let mut v = st.vsync_active;
+                sync_timer(hwnd, &st.surface, &mut t, &mut v);
                 st.timer_ms = t;
+                st.vsync_active = v;
             }
         }
     }
@@ -403,18 +432,25 @@ fn finish_confirm(state: &Rc<RefCell<ConfirmState>>, accepted: bool) {
         if accepted {
             // Hide immediately without timer so modal actions (e.g. UAC) never race with close animation.
             st.visible = false;
+            if st.vsync_active {
+                vsync_unsubscribe(hwnd, WM_APP_DIALOG_VSYNC_TICK);
+                st.vsync_active = false;
+            }
             if st.timer_ms != 0 {
                 unsafe {
                     let _ = KillTimer(hwnd, TIMER_ANIM);
                 }
                 st.timer_ms = 0;
             }
+            st.surface.release_offscreen_caches();
             (cb, Some(hwnd))
         } else {
             st.surface.begin_close();
             let mut t = st.timer_ms;
-            sync_timer(hwnd, &st.surface, &mut t);
+            let mut v = st.vsync_active;
+            sync_timer(hwnd, &st.surface, &mut t, &mut v);
             st.timer_ms = t;
+            st.vsync_active = v;
             (cb, None)
         }
     };
@@ -462,21 +498,31 @@ unsafe extern "system" fn confirm_wnd_proc(
             }
             LRESULT(1)
         }
-        WM_TIMER if wparam.0 == TIMER_ANIM => {
+        WM_APP_DIALOG_VSYNC_TICK | WM_TIMER if msg == WM_APP_DIALOG_VSYNC_TICK || wparam.0 == TIMER_ANIM => {
+            if msg == WM_APP_DIALOG_VSYNC_TICK {
+                vsync_ack(hwnd, WM_APP_DIALOG_VSYNC_TICK);
+            }
             let mut should_hide = false;
             if let Ok(mut st) = state_clone.try_borrow_mut() {
                 if st.surface.step_anim() {
                     st.visible = false;
+                    if st.vsync_active {
+                        vsync_unsubscribe(hwnd, WM_APP_DIALOG_VSYNC_TICK);
+                        st.vsync_active = false;
+                    }
                     if st.timer_ms != 0 {
                         let _ = KillTimer(hwnd, TIMER_ANIM);
                         st.timer_ms = 0;
                     }
+                    st.surface.release_offscreen_caches();
                     should_hide = true;
                 } else if st.visible {
                     render_confirm(&mut st);
                     let mut t = st.timer_ms;
-                    sync_timer(hwnd, &st.surface, &mut t);
+                    let mut v = st.vsync_active;
+                    sync_timer(hwnd, &st.surface, &mut t, &mut v);
                     st.timer_ms = t;
+                    st.vsync_active = v;
                 }
             }
             if should_hide {
@@ -502,7 +548,10 @@ unsafe extern "system" fn confirm_wnd_proc(
                     let hc = st.layout.confirm_rect.contains(x, y);
                     let hcan = st.layout.cancel_rect.contains(x, y);
                     let hx = st.layout.close_rect.contains(x, y);
-                    if hc != st.hover_confirm || hcan != st.hover_cancel || hx != st.hover_close {
+                    if hc != st.hover_confirm
+                        || hcan != st.hover_cancel
+                        || hx != st.hover_close
+                    {
                         st.hover_confirm = hc;
                         st.hover_cancel = hcan;
                         st.hover_close = hx;
@@ -588,6 +637,7 @@ unsafe extern "system" fn confirm_wnd_proc(
         // user must explicitly click Confirm, top-right Close, or press Esc.
         WM_ACTIVATE => LRESULT(0),
         WM_DESTROY => {
+            vsync_unsubscribe(hwnd, WM_APP_DIALOG_VSYNC_TICK);
             let _ = KillTimer(hwnd, TIMER_ANIM);
             LRESULT(0)
         }
@@ -609,6 +659,7 @@ struct InfoCardState {
     win_y: i32,
     dpi: u32,
     timer_ms: u32,
+    vsync_active: bool,
     visible: bool,
     shown_at: Option<Instant>,
     hover_close: bool,
@@ -651,6 +702,7 @@ impl InfoCard {
                 win_y: 0,
                 dpi: 96,
                 timer_ms: 0,
+                vsync_active: false,
                 visible: false,
                 shown_at: None,
                 hover_close: false,
@@ -720,8 +772,10 @@ impl InfoCard {
         st.shown_at = Some(Instant::now());
         render_info_card(&mut st);
         let mut t = st.timer_ms;
-        sync_timer(hwnd, &st.surface, &mut t);
+        let mut v = st.vsync_active;
+        sync_timer(hwnd, &st.surface, &mut t, &mut v);
         st.timer_ms = t;
+        st.vsync_active = v;
         drop(st);
 
         unsafe {
@@ -736,8 +790,10 @@ impl InfoCard {
                 st.surface.begin_close();
                 let hwnd = st.hwnd;
                 let mut t = st.timer_ms;
-                sync_timer(hwnd, &st.surface, &mut t);
+                let mut v = st.vsync_active;
+                sync_timer(hwnd, &st.surface, &mut t, &mut v);
                 st.timer_ms = t;
+                st.vsync_active = v;
             }
         }
     }
@@ -909,21 +965,31 @@ unsafe extern "system" fn info_wnd_proc(
             }
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
-        WM_TIMER if wparam.0 == TIMER_ANIM => {
+        WM_APP_DIALOG_VSYNC_TICK | WM_TIMER if msg == WM_APP_DIALOG_VSYNC_TICK || wparam.0 == TIMER_ANIM => {
+            if msg == WM_APP_DIALOG_VSYNC_TICK {
+                vsync_ack(hwnd, WM_APP_DIALOG_VSYNC_TICK);
+            }
             let mut should_hide = false;
             if let Ok(mut st) = state_clone.try_borrow_mut() {
                 if st.surface.step_anim() {
                     st.visible = false;
+                    if st.vsync_active {
+                        vsync_unsubscribe(hwnd, WM_APP_DIALOG_VSYNC_TICK);
+                        st.vsync_active = false;
+                    }
                     if st.timer_ms != 0 {
                         let _ = KillTimer(hwnd, TIMER_ANIM);
                         st.timer_ms = 0;
                     }
+                    st.surface.release_offscreen_caches();
                     should_hide = true;
                 } else if st.visible {
                     render_info_card(&mut st);
                     let mut t = st.timer_ms;
-                    sync_timer(hwnd, &st.surface, &mut t);
+                    let mut v = st.vsync_active;
+                    sync_timer(hwnd, &st.surface, &mut t, &mut v);
                     st.timer_ms = t;
+                    st.vsync_active = v;
                 }
             }
             if should_hide {
@@ -985,8 +1051,10 @@ unsafe extern "system" fn info_wnd_proc(
                 if hit_close && st.visible && !st.surface.is_closing() {
                     st.surface.begin_close();
                     let mut t = st.timer_ms;
-                    sync_timer(hwnd, &st.surface, &mut t);
+                    let mut v = st.vsync_active;
+                    sync_timer(hwnd, &st.surface, &mut t, &mut v);
                     st.timer_ms = t;
+                    st.vsync_active = v;
                 } else {
                     render_info_card(&mut st);
                 }
@@ -999,8 +1067,10 @@ unsafe extern "system" fn info_wnd_proc(
                     if st.visible && !st.surface.is_closing() {
                         st.surface.begin_close();
                         let mut t = st.timer_ms;
-                        sync_timer(hwnd, &st.surface, &mut t);
+                        let mut v = st.vsync_active;
+                        sync_timer(hwnd, &st.surface, &mut t, &mut v);
                         st.timer_ms = t;
+                        st.vsync_active = v;
                     }
                 }
                 return LRESULT(0);
@@ -1016,14 +1086,17 @@ unsafe extern "system" fn info_wnd_proc(
                     if !grace && st.visible && !st.surface.is_closing() {
                         st.surface.begin_close();
                         let mut t = st.timer_ms;
-                        sync_timer(hwnd, &st.surface, &mut t);
+                        let mut v = st.vsync_active;
+                        sync_timer(hwnd, &st.surface, &mut t, &mut v);
                         st.timer_ms = t;
+                        st.vsync_active = v;
                     }
                 }
             }
             LRESULT(0)
         }
         WM_DESTROY => {
+            vsync_unsubscribe(hwnd, WM_APP_DIALOG_VSYNC_TICK);
             let _ = KillTimer(hwnd, TIMER_ANIM);
             LRESULT(0)
         }
@@ -1052,6 +1125,7 @@ struct HotkeyRecorderState {
     win_y: i32,
     dpi: u32,
     timer_ms: u32,
+    vsync_active: bool,
     visible: bool,
     shown_at: Option<Instant>,
     hover_reset: bool,
@@ -1103,6 +1177,7 @@ impl HotkeyRecorderPopup {
                 win_y: 0,
                 dpi: 96,
                 timer_ms: 0,
+                vsync_active: false,
                 visible: false,
                 shown_at: None,
                 hover_reset: false,
@@ -1192,8 +1267,10 @@ impl HotkeyRecorderPopup {
         st.shown_at = Some(Instant::now());
         render_hotkey_recorder(&mut st);
         let mut t = st.timer_ms;
-        sync_timer(hwnd, &st.surface, &mut t);
+        let mut v = st.vsync_active;
+        sync_timer(hwnd, &st.surface, &mut t, &mut v);
         st.timer_ms = t;
+        st.vsync_active = v;
         drop(st);
 
         unsafe {
@@ -1209,8 +1286,10 @@ impl HotkeyRecorderPopup {
                 st.surface.begin_close();
                 let hwnd = st.hwnd;
                 let mut t = st.timer_ms;
-                sync_timer(hwnd, &st.surface, &mut t);
+                let mut v = st.vsync_active;
+                sync_timer(hwnd, &st.surface, &mut t, &mut v);
                 st.timer_ms = t;
+                st.vsync_active = v;
                 st.on_finish.take()
             } else {
                 None
@@ -1390,8 +1469,10 @@ fn dismiss_hotkey_recorder(state: &Rc<RefCell<HotkeyRecorderState>>) {
             st.surface.begin_close();
             let hwnd = st.hwnd;
             let mut t = st.timer_ms;
-            sync_timer(hwnd, &st.surface, &mut t);
+            let mut v = st.vsync_active;
+            sync_timer(hwnd, &st.surface, &mut t, &mut v);
             st.timer_ms = t;
+            st.vsync_active = v;
             st.on_finish.take()
         } else {
             None
@@ -1444,8 +1525,10 @@ fn try_commit_hotkey(state: &Rc<RefCell<HotkeyRecorderState>>, spec: HotkeySpec)
         st.surface.begin_close();
         let hwnd = st.hwnd;
         let mut t = st.timer_ms;
-        sync_timer(hwnd, &st.surface, &mut t);
+        let mut v = st.vsync_active;
+        sync_timer(hwnd, &st.surface, &mut t, &mut v);
         st.timer_ms = t;
+        st.vsync_active = v;
         st.validator = None;
         st.on_finish.take()
     };
@@ -1482,21 +1565,31 @@ unsafe extern "system" fn hotkey_wnd_proc(
             }
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
-        WM_TIMER if wparam.0 == TIMER_ANIM => {
+        WM_APP_DIALOG_VSYNC_TICK | WM_TIMER if msg == WM_APP_DIALOG_VSYNC_TICK || wparam.0 == TIMER_ANIM => {
+            if msg == WM_APP_DIALOG_VSYNC_TICK {
+                vsync_ack(hwnd, WM_APP_DIALOG_VSYNC_TICK);
+            }
             let mut should_hide = false;
             if let Ok(mut st) = state_clone.try_borrow_mut() {
                 if st.surface.step_anim() {
                     st.visible = false;
+                    if st.vsync_active {
+                        vsync_unsubscribe(hwnd, WM_APP_DIALOG_VSYNC_TICK);
+                        st.vsync_active = false;
+                    }
                     if st.timer_ms != 0 {
                         let _ = KillTimer(hwnd, TIMER_ANIM);
                         st.timer_ms = 0;
                     }
+                    st.surface.release_offscreen_caches();
                     should_hide = true;
                 } else if st.visible {
                     render_hotkey_recorder(&mut st);
                     let mut t = st.timer_ms;
-                    sync_timer(hwnd, &st.surface, &mut t);
+                    let mut v = st.vsync_active;
+                    sync_timer(hwnd, &st.surface, &mut t, &mut v);
                     st.timer_ms = t;
+                    st.vsync_active = v;
                 }
             }
             if should_hide {
@@ -1629,6 +1722,7 @@ unsafe extern "system" fn hotkey_wnd_proc(
             LRESULT(0)
         }
         WM_DESTROY => {
+            vsync_unsubscribe(hwnd, WM_APP_DIALOG_VSYNC_TICK);
             let _ = KillTimer(hwnd, TIMER_ANIM);
             LRESULT(0)
         }

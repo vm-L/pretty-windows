@@ -6,7 +6,7 @@ mod header;
 mod inline_edit;
 mod primitives;
 
-use super::{BoxInner, DragAction, DESKBOX_GLASS_REF_H_DIP, WM_APP_DESKBOX_ICON_READY};
+use super::{BoxInner, BoxRenderBackend, DragAction, DESKBOX_GLASS_REF_H_DIP, WM_APP_DESKBOX_ICON_READY};
 use primitives::fill_grad;
 use crate::color::{Rgb, NEUTRAL_BACKDROP_FALLBACK};
 use crate::deskbox::layout::DeskBoxLayout;
@@ -46,7 +46,10 @@ impl BoxInner {
         } else {
             layout.win_h
         };
-        self.surface.ensure_size(surf_w, surf_h)?;
+        match self.backend {
+            BoxRenderBackend::Gpu(ref mut gpu_surf) => gpu_surf.ensure_size(surf_w, surf_h)?,
+            BoxRenderBackend::Cpu { ref mut surface, .. } => surface.ensure_size(surf_w, surf_h)?,
+        }
         let (title_fmt, edit_fmt, grid_fmt, list_fmt, hint_fmt) = self.ensure_formats(s)?;
 
         let recipe = popup_glass_recipe(
@@ -122,15 +125,21 @@ impl BoxInner {
         };
         let interactive_sizing = self.collapse_animating
             || matches!(self.drag, Some(DragAction::Resize { .. }));
-        let bind_rect = RECT {
-            left: 0,
-            top: 0,
-            right: self.surface.width(),
-            bottom: self.surface.height(),
-        };
 
         unsafe {
-            self.rt.BindDC(self.surface.dc(), &bind_rect)?;
+            if let BoxRenderBackend::Cpu {
+                ref dc_rt,
+                ref surface,
+            } = self.backend
+            {
+                let bind_rect = RECT {
+                    left: 0,
+                    top: 0,
+                    right: surface.width(),
+                    bottom: surface.height(),
+                };
+                dc_rt.BindDC(surface.dc(), &bind_rect)?;
+            }
             // During collapse/expand springs, bake the static expanded glass + content once into an
             // offscreen bitmap brush so every 120 FPS frame blits the full interior via a single
             // `FillRoundedRectangle` without re-rasterizing icons or DirectWrite text on CPU D2D.
@@ -201,7 +210,6 @@ impl BoxInner {
                     M32: card_rect.top,
                 });
                 self.rt.FillRoundedRectangle(&card_rr, anim_brush);
-                self.draw_silk_overlay(card_rect, &card_rr, full_card_h, &recipe);
                 self.draw_header_only(&layout, &title_fmt, &edit_fmt, accent, s);
             } else if let Some(ref bmp) = chrome_bmp {
                 let full_d2d = D2D_RECT_F {
@@ -240,9 +248,9 @@ impl BoxInner {
                 );
 
                 // Fast zero-PushLayer path during live resize drags:
-                // native `FillRoundedRectangle` renders rounded glass + silk directly on the DIB
-                // without allocating/compositing a full-card CPU `geometricMask` layer every frame.
-                let rt_base: ID2D1RenderTarget = self.rt.clone().into();
+                // native `FillRoundedRectangle` renders rounded glass + silk directly
+                // without allocating/compositing a full-card geometricMask layer every frame.
+                let rt_base: ID2D1RenderTarget = self.rt.clone();
                 self.draw_card_glass_body_rounded_on(
                     &rt_base,
                     &card_rect,
@@ -276,7 +284,12 @@ impl BoxInner {
             self.rt.EndDraw(None, None)?;
         }
 
-        self.surface.commit(self.hwnd, self.win_x, self.win_y);
+        match self.backend {
+            BoxRenderBackend::Gpu(ref mut gpu_surf) => gpu_surf.present(self.win_x, self.win_y)?,
+            BoxRenderBackend::Cpu { ref surface, .. } => {
+                surface.commit(self.hwnd, self.win_x, self.win_y);
+            }
+        }
         Ok(())
     }
 
@@ -467,7 +480,10 @@ impl BoxInner {
         let s = (self.dpi.max(96) as f32) / 96.0;
         let w = self.win_w.max(4);
         let h = self.win_h.max(4);
-        self.surface.ensure_size(w, h)?;
+        match self.backend {
+            BoxRenderBackend::Gpu(ref mut gpu_surf) => gpu_surf.ensure_size(w, h)?,
+            BoxRenderBackend::Cpu { ref mut surface, .. } => surface.ensure_size(w, h)?,
+        }
 
         let pad = SHADOW_PAD_DIP * s;
         let card_rect = RectF::new(
@@ -487,15 +503,20 @@ impl BoxInner {
             (self.ui_accent.1 * 255.0).round().clamp(0.0, 255.0) as u8,
             (self.ui_accent.2 * 255.0).round().clamp(0.0, 255.0) as u8,
         );
-        let bind_rect = RECT {
-            left: 0,
-            top: 0,
-            right: self.surface.width(),
-            bottom: self.surface.height(),
-        };
-
         unsafe {
-            self.rt.BindDC(self.surface.dc(), &bind_rect)?;
+            if let BoxRenderBackend::Cpu {
+                ref dc_rt,
+                ref surface,
+            } = self.backend
+            {
+                let bind_rect = RECT {
+                    left: 0,
+                    top: 0,
+                    right: surface.width(),
+                    bottom: surface.height(),
+                };
+                dc_rt.BindDC(surface.dc(), &bind_rect)?;
+            }
             self.rt.BeginDraw();
             self.rt.Clear(Some(&D2D1_COLOR_F {
                 r: 0.0,
@@ -593,7 +614,12 @@ impl BoxInner {
             self.rt.EndDraw(None, None)?;
         }
 
-        self.surface.commit(self.hwnd, self.win_x, self.win_y);
+        match self.backend {
+            BoxRenderBackend::Gpu(ref mut gpu_surf) => gpu_surf.present(self.win_x, self.win_y)?,
+            BoxRenderBackend::Cpu { ref surface, .. } => {
+                surface.commit(self.hwnd, self.win_x, self.win_y);
+            }
+        }
         Ok(())
     }
 

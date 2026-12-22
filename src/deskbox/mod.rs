@@ -159,9 +159,9 @@ mod win {
         DeskBoxSpec, DeskBoxTrayAction,
     };
     use super::desktop::{
-        clear_zorder_notify_pending, find_desktop_defview_host, is_empty_desktop_point,
-        pick_folder_dialog, resolve_monitor_info, DeskBoxZOrderEventHook, DesktopDoubleClickHook,
-        DesktopIconGuard, DesktopZOrderScan,
+        clear_zorder_notify_pending, current_monitor_topology_key, find_desktop_defview_host,
+        is_empty_desktop_point, pick_folder_dialog, resolve_monitor_info, DeskBoxZOrderEventHook,
+        DesktopDoubleClickHook, DesktopIconGuard, DesktopZOrderScan,
     };
     use super::icons::IconService;
     use super::layout::clamp_box_bounds_to_work_area;
@@ -170,7 +170,7 @@ mod win {
         reflow_batch_auto_fit_chain, resolve_non_overlapping_move_rect, BoxRectPx, ChainBoxNode,
     };
     use super::snap_overlay::SnapGuideOverlay;
-    use crate::ui::glass::CompositionEngine;
+    use crate::ui::glass::{CompositionEngine, GpuContext};
     use crate::ui::GlassSurfaceStyle;
     use std::cell::RefCell;
     use std::collections::HashMap;
@@ -198,6 +198,7 @@ mod win {
         d2d_factory: ID2D1Factory1,
         dwrite_factory: IDWriteFactory,
         comp: Option<Rc<CompositionEngine>>,
+        gpu: Option<Rc<RefCell<GpuContext>>>,
         icon_service: Rc<RefCell<IconService>>,
         box_menu: Rc<BoxContextMenu>,
         box_tooltip: Rc<RefCell<BoxTooltip>>,
@@ -210,6 +211,7 @@ mod win {
         surface_style: GlassSurfaceStyle,
         light_glass: bool,
         transparency_enabled: bool,
+        active_topology_key: String,
         last_zorder_check: Instant,
         zorder_followup_until: Option<Instant>,
     }
@@ -223,8 +225,13 @@ mod win {
             light_glass: bool,
         ) -> windows::core::Result<Self> {
             let config_path = portable_config_path();
-            let config = load_or_create(&config_path);
+            let mut config = load_or_create(&config_path);
+            let active_topology_key = current_monitor_topology_key();
+            if !config.apply_topology_snapshot(&active_topology_key) {
+                config.record_topology_snapshot(&active_topology_key);
+            }
             let comp = CompositionEngine::try_new().map(Rc::new);
+            let gpu = GpuContext::try_new(&d2d_factory);
             let icon_service = Rc::new(RefCell::new(IconService::new()));
             let box_menu = Rc::new(BoxContextMenu::new(
                 d2d_factory.clone(),
@@ -246,6 +253,7 @@ mod win {
                 d2d_factory,
                 dwrite_factory,
                 comp,
+                gpu,
                 icon_service,
                 box_menu,
                 box_tooltip,
@@ -258,6 +266,7 @@ mod win {
                 surface_style,
                 light_glass,
                 transparency_enabled,
+                active_topology_key,
                 last_zorder_check: Instant::now()
                     .checked_sub(Duration::from_millis(ZORDER_STEADY_INTERVAL_MS))
                     .unwrap_or_else(Instant::now),
@@ -458,11 +467,42 @@ mod win {
         }
 
         pub fn on_display_change(&mut self) {
+            let next_key = current_monitor_topology_key();
+            if !next_key.is_empty() && next_key != self.active_topology_key {
+                // Switch topology key BEFORE updating specs so the previous monitor topology's
+                // saved snapshot is preserved untouched when displays are unplugged/reattached.
+                self.active_topology_key = next_key.clone();
+                if self.config.apply_topology_snapshot(&next_key) {
+                    let entries = self
+                        .config
+                        .snapshot_for_topology(&next_key)
+                        .map(|s| s.boxes.clone())
+                        .unwrap_or_default();
+                    for b in &mut self.boxes {
+                        let id = b.box_id();
+                        if let Some(entry) = entries.iter().find(|e| e.box_id == id) {
+                            b.apply_topology_layout(entry);
+                        } else {
+                            b.on_display_change();
+                        }
+                    }
+                    self.sync_specs_from_windows();
+                    self.save();
+                    return;
+                }
+            }
             for b in &mut self.boxes {
                 b.on_display_change();
             }
             self.sync_specs_from_windows();
             self.save();
+        }
+
+        /// Releases transient offscreen caches across all boxes when the session locks or sleeps.
+        pub fn on_session_locked(&mut self) {
+            for b in &mut self.boxes {
+                b.purge_transient_caches();
+            }
         }
 
         pub fn on_taskbar_created(&mut self) {
@@ -715,6 +755,7 @@ mod win {
                 self.d2d_factory.clone(),
                 self.dwrite_factory.clone(),
                 self.comp.clone(),
+                self.gpu.clone(),
                 Rc::clone(&self.icon_service),
                 Rc::clone(&self.box_menu),
                 Rc::clone(&self.box_tooltip),
@@ -838,7 +879,9 @@ mod win {
             }
         }
 
-        fn save(&self) {
+        fn save(&mut self) {
+            self.config
+                .record_topology_snapshot(&self.active_topology_key);
             let _ = save_config(&self.config_path, &self.config);
         }
     }

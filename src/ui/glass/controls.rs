@@ -3,7 +3,10 @@ use crate::color::Rgb;
 use crate::ui::{RectF, DIVIDER_H_DIP};
 use windows::Win32::Foundation::{BOOL, RECT};
 use windows::Win32::Graphics::Direct2D::Common::{D2D1_COLOR_F, D2D_POINT_2F, D2D_RECT_F};
-use windows::Win32::Graphics::Direct2D::{ID2D1DCRenderTarget, ID2D1SolidColorBrush, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE, D2D1_ROUNDED_RECT};
+use windows::Win32::Graphics::Direct2D::{
+    ID2D1DCRenderTarget, ID2D1RenderTarget, ID2D1SolidColorBrush, D2D1_DRAW_TEXT_OPTIONS_CLIP,
+    D2D1_ELLIPSE, D2D1_ROUNDED_RECT,
+};
 use windows::Win32::Graphics::DirectWrite::{IDWriteFactory, IDWriteTextFormat, DWRITE_TEXT_METRICS};
 use windows::Win32::Graphics::Gdi::{CreateBitmap, DeleteObject};
 use windows::Win32::UI::WindowsAndMessaging::{CreateIconIndirect, LoadCursorW, HCURSOR, ICONINFO, IDC_HAND};
@@ -11,7 +14,7 @@ use windows::Win32::UI::WindowsAndMessaging::{CreateIconIndirect, LoadCursorW, H
 /// Draws standard menu row hover/active highlight with left accent capsule indicator when selected.
 #[allow(clippy::too_many_arguments)]
 pub unsafe fn draw_row_highlight(
-    rt: &ID2D1DCRenderTarget,
+    rt: &ID2D1RenderTarget,
     rect: RectF,
     hovered: bool,
     selected: bool,
@@ -88,7 +91,7 @@ pub unsafe fn draw_row_highlight(
 
 /// Draws a standard 1 DIP inset horizontal divider below `upper_row`.
 pub unsafe fn draw_divider(
-    rt: &ID2D1DCRenderTarget,
+    rt: &ID2D1RenderTarget,
     upper_row: RectF,
     s: f32,
     light_glass: bool,
@@ -148,7 +151,7 @@ pub unsafe fn measure_text_width(
 /// Draws single-line clipped DirectWrite text inside `rect` and returns the measured width (clamped to `rect.width()`).
 pub unsafe fn draw_text_in_rect_measured(
     dwrite_factory: &IDWriteFactory,
-    rt: &ID2D1DCRenderTarget,
+    rt: &ID2D1RenderTarget,
     text: &str,
     rect: RectF,
     fmt: &IDWriteTextFormat,
@@ -187,7 +190,7 @@ pub unsafe fn draw_text_in_rect_measured(
 /// Draws single-line clipped DirectWrite text inside `rect`.
 pub unsafe fn draw_text_in_rect(
     dwrite_factory: &IDWriteFactory,
-    rt: &ID2D1DCRenderTarget,
+    rt: &ID2D1RenderTarget,
     text: &str,
     rect: RectF,
     fmt: &IDWriteTextFormat,
@@ -199,7 +202,7 @@ pub unsafe fn draw_text_in_rect(
 /// Draws a sleek rounded Liquid Glass slider track, accent fill, and responsive circular thumb knob.
 #[allow(clippy::too_many_arguments)]
 pub unsafe fn draw_glass_slider(
-    rt: &ID2D1DCRenderTarget,
+    rt: &ID2D1RenderTarget,
     track: RectF,
     level: f32,
     dimmed: bool,
@@ -343,7 +346,7 @@ pub unsafe fn draw_glass_slider(
 
 /// Draws compact beamed eighth-notes vector icon centered at `(cx, cy)`.
 pub unsafe fn draw_music_note_icon(
-    rt: &ID2D1DCRenderTarget,
+    rt: &ID2D1RenderTarget,
     cx: f32,
     cy: f32,
     s: f32,
@@ -402,7 +405,7 @@ pub unsafe fn draw_music_note_icon(
 
 #[inline]
 unsafe fn self_line(
-    rt: &ID2D1DCRenderTarget,
+    rt: &ID2D1RenderTarget,
     x0: f32,
     y0: f32,
     x1: f32,
@@ -415,7 +418,7 @@ unsafe fn self_line(
 
 /// Draws the dual horizontal slider-bars "设置" vector icon centered at `(cx, cy)`.
 pub unsafe fn draw_settings_icon(
-    rt: &ID2D1DCRenderTarget,
+    rt: &ID2D1RenderTarget,
     cx: f32,
     cy: f32,
     s: f32,
@@ -449,7 +452,7 @@ pub unsafe fn draw_settings_icon(
 
 /// Draws a Win11-style Liquid Glass pill toggle switch aligned right at `right_x` vertically centered at `cy`.
 pub unsafe fn draw_pill_switch(
-    rt: &ID2D1DCRenderTarget,
+    rt: &ID2D1RenderTarget,
     right_x: f32,
     cy: f32,
     on: bool,

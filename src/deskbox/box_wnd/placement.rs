@@ -108,6 +108,8 @@ impl BoxInner {
                 SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
             );
         }
+        self.backend
+            .notify_external_bounds(self.win_x, self.win_y, self.win_w, self.win_h);
         self.sync_blur_layer();
         self.register_peer_rect();
     }
@@ -334,6 +336,7 @@ impl BoxInner {
                 SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOSENDCHANGING,
             );
         }
+        self.backend.notify_external_bounds(wx, wy, ww, wh);
         self.sync_blur_layer();
         self.register_peer_rect();
     }

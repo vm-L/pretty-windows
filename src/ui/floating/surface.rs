@@ -8,9 +8,10 @@ use crate::system::{
 };
 use crate::ui::glass::{
     capture_blurred_desktop_backdrop_excluding, create_dc_render_target, create_round_cap_stroke,
-    d2d_color_rgb, d2d_rect, draw_glass_interior, draw_rounded_card_rim, draw_rounded_card_shadows,
-    draw_text_in_rect, identity_matrix, muted_text_color, primary_text_color, update_silk_bitmap,
-    LayeredSurface, PopupNoiseCache,
+    d2d_color_rgb, d2d_rect,
+    draw_glass_interior, draw_rounded_card_rim, draw_rounded_card_shadows, draw_text_in_rect,
+    identity_matrix, muted_text_color, primary_text_color, update_silk_bitmap, LayeredSurface,
+    PopupNoiseCache,
 };
 use crate::ui::{
     compute_halo_pair, ease_retract, notify_interactive_anim_frame, popup_glass_recipe, rgb_luma,
@@ -129,6 +130,15 @@ impl FloatingSurface {
             last_tick: Instant::now(),
             target_recreated: false,
         })
+    }
+
+    /// Releases recreatable offscreen bitmaps and backing DIB when a floating window hides.
+    pub fn release_offscreen_caches(&mut self) {
+        self.backdrop_bmp = None;
+        self.silk_bmp = None;
+        self.last_silk_tick = None;
+        self.noise_cache.clear();
+        self.surface.release_bitmap();
     }
 
     #[allow(dead_code)]

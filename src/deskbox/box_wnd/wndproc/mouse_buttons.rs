@@ -480,6 +480,7 @@ pub(super) unsafe fn handle_lbutton_up(
     if let Some((wx, wy, ww, wh)) = commit_swp {
         let _ = SetWindowPos(hwnd, None, wx, wy, ww, wh, SWP_NOZORDER | SWP_NOACTIVATE);
         if let Ok(mut st) = rc.try_borrow_mut() {
+            st.backend.notify_external_bounds(wx, wy, ww, wh);
             st.sync_blur_layer();
             st.register_peer_rect();
             let _ = st.render();

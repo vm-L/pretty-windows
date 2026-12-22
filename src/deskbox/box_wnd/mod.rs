@@ -15,8 +15,8 @@ pub use state::{BatchAutoFitInfo, PeerBoxEntry, PeerRegistry};
 pub use tooltip::BoxTooltip;
 
 use state::{
-    AnimBodyCacheKey, BoxDisplayItem, BoxInner, BoxWndUserData, ChromeCacheKey, DirScanPayload,
-    DragAction, HighResTimerGuard, HoverTarget, InlineEditMode, TodoDisplaySlot,
+    AnimBodyCacheKey, BoxDisplayItem, BoxInner, BoxRenderBackend, BoxWndUserData, ChromeCacheKey,
+    DirScanPayload, DragAction, HoverTarget, InlineEditMode, TodoDisplaySlot,
     DESKBOX_GLASS_REF_H_DIP,
 };
 
@@ -33,8 +33,8 @@ use super::snap::{
 use super::snap_overlay::SnapGuideOverlay;
 use crate::system::exclude_from_peek;
 use crate::ui::glass::{
-    create_dc_render_target, create_round_cap_stroke, CompositionEngine, LayeredSurface,
-    PopupNoiseCache,
+    create_dc_render_target, create_round_cap_stroke, CompositionEngine, GpuContext,
+    GpuWindowSurface, LayeredSurface, PopupNoiseCache,
 };
 use crate::ui::{GlassSurfaceStyle, Spring1D, SILK_H, SILK_W};
 use std::cell::RefCell;
@@ -46,7 +46,7 @@ use std::time::Instant;
 use windows::core::{w, PCWSTR};
 use windows::UI::Composition::Visual;
 use windows::Win32::Foundation::{BOOL, HWND, RECT};
-use windows::Win32::Graphics::Direct2D::{ID2D1DCRenderTarget, ID2D1Factory1, ID2D1Layer};
+use windows::Win32::Graphics::Direct2D::{ID2D1Factory1, ID2D1Layer, ID2D1RenderTarget};
 use windows::Win32::Graphics::DirectWrite::IDWriteFactory;
 use windows::Win32::Graphics::Dwm::{
     DwmSetWindowAttribute, DWMWA_USE_HOSTBACKDROPBRUSH, DWMWA_WINDOW_CORNER_PREFERENCE,
@@ -70,17 +70,15 @@ pub const WM_APP_DESKBOX_HOST_CMD: u32 = WM_APP + 64;
 pub const WM_APP_DESKBOX_ZORDER_SYNC: u32 = WM_APP + 65;
 pub const WM_APP_DESKBOX_DIR_LOADED: u32 = WM_APP + 66;
 pub const WM_APP_DESKBOX_DESKTOP_DBLCLK: u32 = WM_APP + 67;
+pub const WM_APP_DESKBOX_VSYNC_TICK: u32 = WM_APP + 68;
 
 pub const HOST_CMD_NEW_FOLDER_PORTAL: usize = 2;
 pub const HOST_CMD_DELETE_BOX: usize = 3;
 pub const HOST_CMD_PERSIST_CONFIG: usize = 4;
 
 pub(super) const TIMER_HOVER_COLLAPSE_ID: usize = 2;
-pub(super) const TIMER_BOX_ANIM_ID: usize = 3;
 pub(super) const TIMER_TOOLTIP_ID: usize = 4;
 pub(super) const TIMER_HOVER_MENU_ID: usize = 5;
-// 8ms cadence feeds both 60Hz and high-refresh monitors cleanly without aliasing 15.625ms ticks.
-const BOX_ANIM_INTERVAL_MS: u32 = 8;
 // Second-order near-critically-damped springs (ζ ≈ 0.97) for silky velocity-continuous hover expand/retract.
 const COLLAPSE_EXPAND_STIFFNESS: f32 = 780.0;
 const COLLAPSE_EXPAND_DAMPING: f32 = 54.0;
@@ -109,6 +107,7 @@ impl BoxWnd {
         d2d_factory: ID2D1Factory1,
         dwrite_factory: IDWriteFactory,
         comp: Option<Rc<CompositionEngine>>,
+        gpu: Option<Rc<RefCell<GpuContext>>>,
         icon_service: Rc<RefCell<IconService>>,
         box_menu: Rc<BoxContextMenu>,
         box_tooltip: Rc<RefCell<BoxTooltip>>,
@@ -215,8 +214,14 @@ impl BoxWnd {
                 None => (None, None),
             };
 
+            let use_gpu_style = gpu.is_some();
+            let box_ex = if use_gpu_style {
+                WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOOLWINDOW
+            } else {
+                WS_EX_LAYERED | WS_EX_TOOLWINDOW
+            };
             let box_hwnd = match CreateWindowExW(
-                WS_EX_LAYERED | WS_EX_TOOLWINDOW,
+                box_ex,
                 BOX_CLASS_NAME,
                 w!("PrettyWindowsDeskBox"),
                 WS_POPUP,
@@ -240,27 +245,78 @@ impl BoxWnd {
                 }
             };
             exclude_from_peek(box_hwnd);
+            let _ = DwmSetWindowAttribute(
+                box_hwnd,
+                DWMWA_WINDOW_CORNER_PREFERENCE,
+                (&no_round as *const DWM_WINDOW_CORNER_PREFERENCE).cast(),
+                size_of::<DWM_WINDOW_CORNER_PREFERENCE>() as u32,
+            );
 
-            let d2d_init = (|| -> windows::core::Result<(
-                ID2D1DCRenderTarget,
-                ID2D1Layer,
-                LayeredSurface,
-            )> {
-                let rt = create_dc_render_target(&d2d_factory)?;
-                let content_layer = rt.CreateLayer(None)?;
-                let surface = LayeredSurface::new()?;
-                Ok((rt, content_layer, surface))
-            })();
-            let (rt, content_layer, surface) = match d2d_init {
-                Ok(v) => v,
-                Err(e) => {
-                    let _ = DestroyWindow(box_hwnd);
-                    if let Some(target) = comp_target {
-                        let _ = target.SetRoot(None::<&Visual>);
-                        let _ = target.Close();
+            let gpu_init = gpu.as_ref().and_then(|gpu_rc| {
+                let mut surf =
+                    GpuWindowSurface::new(box_hwnd, Rc::clone(gpu_rc), win_w, win_h).ok()?;
+                let rt = surf.render_target();
+                let Ok(layer) = rt.CreateLayer(None) else {
+                    surf.teardown();
+                    return None;
+                };
+                surf.notify_bounds_changed(win_x, win_y, win_w, win_h);
+                Some((rt, layer, BoxRenderBackend::Gpu(surf)))
+            });
+
+            let (rt, content_layer, backend) = match gpu_init {
+                Some(v) => v,
+                None => {
+                    if use_gpu_style {
+                        // Switch window style back to layered when falling back to CPU DIB rendering.
+                        let ex = windows::Win32::UI::WindowsAndMessaging::GetWindowLongPtrW(
+                            box_hwnd,
+                            windows::Win32::UI::WindowsAndMessaging::GWL_EXSTYLE,
+                        ) as u32;
+                        let fallback_ex =
+                            (ex & !WS_EX_NOREDIRECTIONBITMAP.0) | WS_EX_LAYERED.0;
+                        SetWindowLongPtrW(
+                            box_hwnd,
+                            windows::Win32::UI::WindowsAndMessaging::GWL_EXSTYLE,
+                            fallback_ex as isize,
+                        );
+                        let _ = windows::Win32::UI::WindowsAndMessaging::SetWindowPos(
+                            box_hwnd,
+                            None,
+                            0,
+                            0,
+                            0,
+                            0,
+                            windows::Win32::UI::WindowsAndMessaging::SWP_NOMOVE
+                                | windows::Win32::UI::WindowsAndMessaging::SWP_NOSIZE
+                                | windows::Win32::UI::WindowsAndMessaging::SWP_NOZORDER
+                                | windows::Win32::UI::WindowsAndMessaging::SWP_NOACTIVATE
+                                | windows::Win32::UI::WindowsAndMessaging::SWP_FRAMECHANGED,
+                        );
                     }
-                    let _ = DestroyWindow(blur_hwnd);
-                    return Err(e);
+                    let cpu_init = (|| -> windows::core::Result<(
+                        ID2D1RenderTarget,
+                        ID2D1Layer,
+                        BoxRenderBackend,
+                    )> {
+                        let dc_rt = create_dc_render_target(&d2d_factory)?;
+                        let content_layer = dc_rt.CreateLayer(None)?;
+                        let surface = LayeredSurface::new()?;
+                        let rt: ID2D1RenderTarget = dc_rt.clone().into();
+                        Ok((rt, content_layer, BoxRenderBackend::Cpu { dc_rt, surface }))
+                    })();
+                    match cpu_init {
+                        Ok(v) => v,
+                        Err(e) => {
+                            let _ = DestroyWindow(box_hwnd);
+                            if let Some(target) = comp_target {
+                                let _ = target.SetRoot(None::<&Visual>);
+                                let _ = target.Close();
+                            }
+                            let _ = DestroyWindow(blur_hwnd);
+                            return Err(e);
+                        }
+                    }
                 }
             };
             let round_stroke = create_round_cap_stroke(&d2d_factory);
@@ -299,6 +355,7 @@ impl BoxWnd {
                 d2d_factory,
                 dwrite_factory,
                 comp,
+                gpu,
                 icon_service,
                 box_menu,
                 box_tooltip,
@@ -344,7 +401,7 @@ impl BoxWnd {
                 content_layer,
                 round_stroke,
                 rt,
-                surface,
+                backend,
                 cached_title_fmt: None,
                 cached_edit_fmt: None,
                 cached_grid_fmt: None,
@@ -381,7 +438,7 @@ impl BoxWnd {
                 edge_animating: false,
                 suppress_edge_open_until_leave: false,
                 last_anim_tick: Instant::now(),
-                high_res_timer: None,
+                vsync_active: false,
                 search_active: false,
                 search_query: String::new(),
                 scroll_y: 0.0,
@@ -657,6 +714,29 @@ impl BoxWnd {
         if let Ok(mut st) = self.inner.try_borrow_mut() {
             st.reattach_desktop_layer_internal();
         }
+    }
+
+    pub fn purge_transient_caches(&mut self) {
+        if let Ok(mut st) = self.inner.try_borrow_mut() {
+            st.purge_transient_caches();
+        }
+    }
+
+    pub fn apply_topology_layout(&mut self, entry: &super::config::BoxLayoutEntry) {
+        if let Ok(mut st) = self.inner.try_borrow_mut() {
+            st.spec.monitor_id = entry.monitor_id.clone();
+            st.spec.x_dip = entry.x_dip;
+            st.spec.y_dip = entry.y_dip;
+            st.spec.w_dip = entry.w_dip.max(BOX_MIN_WIDTH_DIP);
+            st.spec.h_dip = entry.h_dip.max(BOX_MIN_HEIGHT_DIP);
+            st.spec.collapsed = entry.collapsed;
+            st.spec.edge_auto_hide = entry.edge_auto_hide;
+            st.hover_expanded = false;
+            st.collapse_animating = false;
+            st.edge_animating = false;
+            st.clear_anim_body_cache();
+        }
+        self.on_display_change();
     }
 
     pub fn maintain_desktop_zorder_with_scan(

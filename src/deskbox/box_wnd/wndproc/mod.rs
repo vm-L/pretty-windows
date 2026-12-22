@@ -13,10 +13,10 @@ use mouse_move::{handle_capture_changed, handle_mouse_leave, handle_mouse_move};
 
 use super::{
     BoxInner, BoxMenuAction, BoxMenuContext, BoxMenuKind, BoxWndUserData, InlineEditMode,
-    BOX_MENU_CLOSED_CODE, HOST_CMD_DELETE_BOX, TIMER_BOX_ANIM_ID, TIMER_HOVER_COLLAPSE_ID,
-    TIMER_HOVER_MENU_ID, TIMER_TOOLTIP_ID, WM_APP_DESKBOX_DIR_CHANGED, WM_APP_DESKBOX_DIR_LOADED,
+    BOX_MENU_CLOSED_CODE, HOST_CMD_DELETE_BOX, TIMER_HOVER_COLLAPSE_ID, TIMER_HOVER_MENU_ID,
+    TIMER_TOOLTIP_ID, WM_APP_DESKBOX_DIR_CHANGED, WM_APP_DESKBOX_DIR_LOADED,
     WM_APP_DESKBOX_DROP, WM_APP_DESKBOX_HOST_CMD, WM_APP_DESKBOX_ICON_READY,
-    WM_APP_DESKBOX_MENU_ACTION, WM_APP_DESKBOX_ZORDER_SYNC,
+    WM_APP_DESKBOX_MENU_ACTION, WM_APP_DESKBOX_VSYNC_TICK, WM_APP_DESKBOX_ZORDER_SYNC,
 };
 use crate::deskbox::config::{normalize_path_key, BoxKind};
 use crate::deskbox::desktop::{
@@ -25,6 +25,7 @@ use crate::deskbox::desktop::{
 use crate::deskbox::dnd::{DROP_EVENT_ENTER, DROP_EVENT_FILES, DROP_EVENT_LEAVE};
 use crate::deskbox::layout::clamp_box_bounds_to_work_area;
 use crate::deskbox::shell_menu::ActiveShellMenu;
+use crate::ui::glass::vsync_ack;
 use crate::ui::SHADOW_PAD_DIP;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -134,6 +135,13 @@ pub(in super::super) unsafe extern "system" fn deskbox_wnd_proc(
     }
 
     match msg {
+        WM_ERASEBKGND => LRESULT(1),
+        WM_PAINT => {
+            let mut ps = PAINTSTRUCT::default();
+            let _ = BeginPaint(hwnd, &mut ps);
+            let _ = EndPaint(hwnd, &ps);
+            LRESULT(0)
+        }
         WM_CLOSE => LRESULT(0),
         WM_SYSCOMMAND => {
             let cmd = wparam.0 & 0xFFF0;
@@ -292,12 +300,15 @@ pub(in super::super) unsafe extern "system" fn deskbox_wnd_proc(
         }
         WM_MOUSEMOVE => handle_mouse_move(hwnd, &rc, lparam),
         WM_MOUSELEAVE_MSG => handle_mouse_leave(hwnd, &rc),
+        WM_APP_DESKBOX_VSYNC_TICK => {
+            vsync_ack(hwnd, WM_APP_DESKBOX_VSYNC_TICK);
+            if let Ok(mut st) = rc.try_borrow_mut() {
+                st.step_box_animations();
+            }
+            LRESULT(0)
+        }
         WM_TIMER => {
-            if wparam.0 == TIMER_BOX_ANIM_ID {
-                if let Ok(mut st) = rc.try_borrow_mut() {
-                    st.step_box_animations();
-                }
-            } else if wparam.0 == TIMER_TOOLTIP_ID {
+            if wparam.0 == TIMER_TOOLTIP_ID {
                 let _ = KillTimer(hwnd, TIMER_TOOLTIP_ID);
                 if let Ok(st) = rc.try_borrow() {
                     if st.drag.is_none()
@@ -841,6 +852,7 @@ pub(in super::super) unsafe extern "system" fn deskbox_wnd_proc(
                             wh,
                             SWP_NOZORDER | SWP_NOACTIVATE,
                         );
+                        st.backend.notify_external_bounds(wx, wy, ww, wh);
                         st.sync_blur_layer();
                         st.register_peer_rect();
                     }

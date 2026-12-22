@@ -281,7 +281,10 @@ mod win {
         fn on_session_lock_changed(&mut self, locked: bool) {
             self.session_locked = locked;
             self.sync_taskbar_timer();
-            if !locked {
+            if locked {
+                self.deskbox.on_session_locked();
+                crate::system::trim_process_working_set();
+            } else {
                 crate::system::prewarm_shell_launcher();
                 self.deskbox.on_session_unlocked();
             }

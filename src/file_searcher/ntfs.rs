@@ -39,112 +39,352 @@ const ROOT_FRN: u64 = 5;
 const IO_BUF_BYTES: usize = 64 * 1024;
 const GENERIC_READ_ACCESS: u32 = 0x8000_0000;
 
-/// Compact parent-link MFT node used for O(depth) full-path reconstruction.
-#[derive(Clone, Debug)]
-struct FrnNode {
+/// Compact parent-link directory node indexing directly into `VolumeIndex::arena`.
+#[derive(Clone, Copy, Debug)]
+struct DirNode {
+    parent_frn: u64,
+    name_off: u32,
+    name_len: u16,
+}
+
+/// Raw entry collected during initial MFT scan before compaction into `arena`.
+struct RawScanNode {
     parent_frn: u64,
     name: String,
     is_dir: bool,
 }
 
-/// Cache-friendly contiguous scan entry pre-computing lowercase & pinyin initials ONCE at index time.
-#[derive(Clone, Debug)]
-struct FlatEntry {
+const ENTRY_FLAG_DIR: u8 = 1 << 0;
+const ENTRY_FLAG_DELETED: u8 = 1 << 1;
+
+/// Cache-friendly 40-byte `Copy` entry referencing `VolumeIndex::arena` with zero per-file heap allocations.
+/// Deduplicates lowercase strings (when `name_lower == name`) and empty ASCII pinyin initials (`len == 0`).
+#[derive(Clone, Copy, Debug)]
+struct CompactEntry {
     frn48: u64,
     parent_frn: u64,
-    is_dir: bool,
-    name: String,
-    name_lower: String,
-    pinyin_initials: String,
+    name_off: u32,
+    lower_off: u32,
+    pinyin_off: u32,
     letter_mask: u32,
+    name_len: u16,
+    lower_len: u16,
+    pinyin_len: u16,
+    flags: u8,
 }
 
-impl FlatEntry {
-    fn new(frn48: u64, parent_frn: u64, name: String, is_dir: bool) -> Self {
-        let name_lower = name.to_lowercase();
-        let (pinyin_initials, letter_mask) = compute_pinyin_index(&name);
-        Self {
-            frn48,
-            parent_frn,
-            is_dir,
-            name,
-            name_lower,
-            pinyin_initials,
-            letter_mask,
-        }
+impl CompactEntry {
+    #[inline]
+    fn is_dir(&self) -> bool {
+        (self.flags & ENTRY_FLAG_DIR) != 0
+    }
+
+    #[inline]
+    fn is_deleted(&self) -> bool {
+        (self.flags & ENTRY_FLAG_DELETED) != 0
     }
 }
 
-/// In-memory directory FRN tree + contiguous flat scan array for a single NTFS volume (e.g. `C:`).
+const _: () = {
+    assert!(size_of::<CompactEntry>() == 40);
+};
+
+#[inline]
+fn arena_push(arena: &mut String, text: &str) -> Option<(u32, u16)> {
+    let off = u32::try_from(arena.len()).ok()?;
+    let len = u16::try_from(text.len()).ok()?;
+    arena.push_str(text);
+    Some((off, len))
+}
+
+#[inline]
+fn arena_slice(arena: &str, off: u32, len: u16) -> &str {
+    if len == 0 {
+        return "";
+    }
+    let start = off as usize;
+    let end = start + (len as usize);
+    &arena[start..end]
+}
+
+const COMPACT_DEAD_BYTES_MIN: usize = 4 * 1024 * 1024;
+
+/// In-memory directory FRN tree + single-arena compact flat array for a single NTFS volume (e.g. `C:`).
 struct VolumeIndex {
     drive_letter: char,
-    /// After `rebuild_flat()`, retains ONLY directory nodes (`is_dir == true`) to avoid duplicating
-    /// ~1M leaf file names already stored in `flat`.
-    entries: HashMap<u64, FrnNode>,
-    flat: Vec<FlatEntry>,
-    frn_to_flat: HashMap<u64, usize>,
+    /// Temporary map populated ONLY during `scan_ntfs_volume`, drained and emptied by `rebuild_flat()`.
+    scan_staging: HashMap<u64, RawScanNode>,
+    /// Compact directory-only parent-link table referencing `arena`.
+    dirs: HashMap<u64, DirNode>,
+    /// Contiguous UTF-8 pool holding all filenames, deduplicated lowercase names, and pinyin initials.
+    arena: String,
+    /// Contiguous array of 40-byte `Copy` entries. Prefix `[..sorted_len]` is sorted by `frn48`.
+    flat: Vec<CompactEntry>,
+    sorted_len: usize,
+    /// Maps newly inserted `frn48` entries at indices `>= sorted_len` (tiny compared to full volume).
+    live_index: HashMap<u64, u32>,
+    live_count: usize,
+    dead_arena_bytes: usize,
 }
 
 impl VolumeIndex {
     fn new(drive_letter: char) -> Self {
         Self {
             drive_letter,
-            entries: HashMap::new(),
+            scan_staging: HashMap::new(),
+            dirs: HashMap::new(),
+            arena: String::new(),
             flat: Vec::new(),
-            frn_to_flat: HashMap::new(),
+            sorted_len: 0,
+            live_index: HashMap::new(),
+            live_count: 0,
+            dead_arena_bytes: 0,
         }
     }
 
-    /// Rebuilds the contiguous `flat` scan array once after initial MFT enumeration,
-    /// then prunes non-directory leaf nodes from `entries` to cut RAM usage ~40-50%.
-    fn rebuild_flat(&mut self) {
-        self.flat.clear();
-        self.flat.reserve(self.entries.len());
-        self.frn_to_flat.clear();
-        self.frn_to_flat.reserve(self.entries.len());
-        for (&frn48, node) in &self.entries {
-            let idx = self.flat.len();
-            self.flat.push(FlatEntry::new(
-                frn48,
-                node.parent_frn,
-                node.name.clone(),
-                node.is_dir,
-            ));
-            self.frn_to_flat.insert(frn48, idx);
-        }
-        self.entries.retain(|_, node| node.is_dir);
-        self.entries.shrink_to_fit();
+    #[inline]
+    fn entry_name(&self, e: &CompactEntry) -> &str {
+        arena_slice(&self.arena, e.name_off, e.name_len)
     }
 
-    fn upsert_live(&mut self, frn48: u64, node: FrnNode) {
-        let fe = FlatEntry::new(frn48, node.parent_frn, node.name.clone(), node.is_dir);
-        if node.is_dir {
-            self.entries.insert(frn48, node);
+    #[inline]
+    fn entry_lower(&self, e: &CompactEntry) -> &str {
+        arena_slice(&self.arena, e.lower_off, e.lower_len)
+    }
+
+    #[inline]
+    fn entry_pinyin(&self, e: &CompactEntry) -> &str {
+        arena_slice(&self.arena, e.pinyin_off, e.pinyin_len)
+    }
+
+    #[inline]
+    fn encode_entry_strings(&mut self, name: &str) -> Option<(u32, u16, u32, u16, u32, u16, u32)> {
+        let (name_off, name_len) = arena_push(&mut self.arena, name)?;
+        let lower = name.to_lowercase();
+        let (lower_off, lower_len) = if lower == name {
+            (name_off, name_len)
         } else {
-            self.entries.remove(&frn48);
+            arena_push(&mut self.arena, &lower)?
+        };
+        let (initials, letter_mask) = compute_pinyin_index(name);
+        let (pinyin_off, pinyin_len) = if initials.is_empty() {
+            (0, 0)
+        } else {
+            arena_push(&mut self.arena, &initials)?
+        };
+        Some((
+            name_off,
+            name_len,
+            lower_off,
+            lower_len,
+            pinyin_off,
+            pinyin_len,
+            letter_mask,
+        ))
+    }
+
+    #[inline]
+    fn entry_unique_bytes(e: &CompactEntry) -> usize {
+        let mut bytes = e.name_len as usize;
+        if e.lower_off != e.name_off {
+            bytes += e.lower_len as usize;
         }
-        if let Some(&idx) = self.frn_to_flat.get(&frn48) {
-            if let Some(slot) = self.flat.get_mut(idx) {
-                *slot = fe;
-                return;
+        if e.pinyin_len > 0 {
+            bytes += e.pinyin_len as usize;
+        }
+        bytes
+    }
+
+    #[inline]
+    fn find_flat_idx(&self, frn48: u64) -> Option<usize> {
+        if let Ok(idx) = self.flat[..self.sorted_len].binary_search_by_key(&frn48, |e| e.frn48) {
+            return Some(idx);
+        }
+        self.live_index.get(&frn48).map(|&i| i as usize)
+    }
+
+    /// Drains `scan_staging` into the single-arena `flat` array sorted by `frn48`,
+    /// retains only compact `DirNode` entries in `dirs`, and shrinks all buffers tightly.
+    fn rebuild_flat(&mut self) {
+        let staging = std::mem::take(&mut self.scan_staging);
+        let count = staging.len();
+        self.dirs.clear();
+        self.arena.clear();
+        self.arena.reserve(count.saturating_mul(24));
+        self.flat.clear();
+        self.flat.reserve(count);
+        self.live_index.clear();
+        self.dead_arena_bytes = 0;
+
+        for (frn48, node) in staging {
+            let Some((name_off, name_len, lower_off, lower_len, pinyin_off, pinyin_len, letter_mask)) =
+                self.encode_entry_strings(&node.name)
+            else {
+                continue;
+            };
+            if node.is_dir {
+                self.dirs.insert(
+                    frn48,
+                    DirNode {
+                        parent_frn: node.parent_frn,
+                        name_off,
+                        name_len,
+                    },
+                );
             }
+            self.flat.push(CompactEntry {
+                frn48,
+                parent_frn: node.parent_frn,
+                name_off,
+                lower_off,
+                pinyin_off,
+                letter_mask,
+                name_len,
+                lower_len,
+                pinyin_len,
+                flags: if node.is_dir { ENTRY_FLAG_DIR } else { 0 },
+            });
         }
-        let idx = self.flat.len();
-        self.flat.push(fe);
-        self.frn_to_flat.insert(frn48, idx);
+
+        self.flat.sort_unstable_by_key(|e| e.frn48);
+        self.sorted_len = self.flat.len();
+        self.live_count = self.flat.len();
+        self.flat.shrink_to_fit();
+        self.dirs.shrink_to_fit();
+        self.arena.shrink_to_fit();
+    }
+
+    fn upsert_live(&mut self, frn48: u64, node: RawScanNode) {
+        let Some((name_off, name_len, lower_off, lower_len, pinyin_off, pinyin_len, letter_mask)) =
+            self.encode_entry_strings(&node.name)
+        else {
+            return;
+        };
+        if node.is_dir {
+            self.dirs.insert(
+                frn48,
+                DirNode {
+                    parent_frn: node.parent_frn,
+                    name_off,
+                    name_len,
+                },
+            );
+        } else {
+            self.dirs.remove(&frn48);
+        }
+        let fe = CompactEntry {
+            frn48,
+            parent_frn: node.parent_frn,
+            name_off,
+            lower_off,
+            pinyin_off,
+            letter_mask,
+            name_len,
+            lower_len,
+            pinyin_len,
+            flags: if node.is_dir { ENTRY_FLAG_DIR } else { 0 },
+        };
+        if let Some(idx) = self.find_flat_idx(frn48) {
+            let prev = self.flat[idx];
+            if prev.is_deleted() {
+                self.live_count += 1;
+            } else {
+                self.dead_arena_bytes = self
+                    .dead_arena_bytes
+                    .saturating_add(Self::entry_unique_bytes(&prev));
+            }
+            self.flat[idx] = fe;
+        } else if let Ok(idx_u32) = u32::try_from(self.flat.len()) {
+            self.flat.push(fe);
+            self.live_index.insert(frn48, idx_u32);
+            self.live_count += 1;
+        }
+        self.maybe_compact_arena();
     }
 
     fn remove_live(&mut self, frn48: u64) {
-        self.entries.remove(&frn48);
-        if let Some(idx) = self.frn_to_flat.remove(&frn48) {
-            let last_idx = self.flat.len().saturating_sub(1);
-            self.flat.swap_remove(idx);
-            if idx < last_idx {
-                if let Some(swapped) = self.flat.get(idx) {
-                    self.frn_to_flat.insert(swapped.frn48, idx);
-                }
+        self.dirs.remove(&frn48);
+        if let Some(idx) = self.find_flat_idx(frn48) {
+            let slot = &mut self.flat[idx];
+            if !slot.is_deleted() {
+                slot.flags |= ENTRY_FLAG_DELETED;
+                self.live_count = self.live_count.saturating_sub(1);
+                self.dead_arena_bytes = self
+                    .dead_arena_bytes
+                    .saturating_add(Self::entry_unique_bytes(slot));
             }
         }
+        self.maybe_compact_arena();
+    }
+
+    fn maybe_compact_arena(&mut self) {
+        if self.dead_arena_bytes >= COMPACT_DEAD_BYTES_MIN
+            && self.dead_arena_bytes.saturating_mul(4) >= self.arena.len()
+        {
+            self.compact_arena();
+        }
+    }
+
+    fn compact_arena(&mut self) {
+        let old_arena = std::mem::take(&mut self.arena);
+        let old_flat = std::mem::take(&mut self.flat);
+        self.arena.reserve(old_arena.len().saturating_sub(self.dead_arena_bytes));
+        self.flat.reserve(self.live_count);
+        self.dirs.clear();
+        self.live_index.clear();
+        self.dead_arena_bytes = 0;
+
+        for mut entry in old_flat {
+            if entry.is_deleted() {
+                continue;
+            }
+            let name = arena_slice(&old_arena, entry.name_off, entry.name_len);
+            let Some((name_off, name_len)) = arena_push(&mut self.arena, name) else {
+                continue;
+            };
+            let (lower_off, lower_len) = if entry.lower_off == entry.name_off {
+                (name_off, name_len)
+            } else {
+                let lower = arena_slice(&old_arena, entry.lower_off, entry.lower_len);
+                match arena_push(&mut self.arena, lower) {
+                    Some(v) => v,
+                    None => continue,
+                }
+            };
+            let (pinyin_off, pinyin_len) = if entry.pinyin_len == 0 {
+                (0, 0)
+            } else {
+                let py = arena_slice(&old_arena, entry.pinyin_off, entry.pinyin_len);
+                match arena_push(&mut self.arena, py) {
+                    Some(v) => v,
+                    None => continue,
+                }
+            };
+            entry.name_off = name_off;
+            entry.name_len = name_len;
+            entry.lower_off = lower_off;
+            entry.lower_len = lower_len;
+            entry.pinyin_off = pinyin_off;
+            entry.pinyin_len = pinyin_len;
+            if entry.is_dir() {
+                self.dirs.insert(
+                    entry.frn48,
+                    DirNode {
+                        parent_frn: entry.parent_frn,
+                        name_off,
+                        name_len,
+                    },
+                );
+            }
+            self.flat.push(entry);
+        }
+
+        self.flat.sort_unstable_by_key(|e| e.frn48);
+        self.sorted_len = self.flat.len();
+        self.live_count = self.flat.len();
+        self.flat.shrink_to_fit();
+        self.dirs.shrink_to_fit();
+        self.arena.shrink_to_fit();
     }
 
     /// Reconstructs the directory path for `parent_frn` (`C:\` for `ROOT_FRN`, or `C:\Dir\Sub`).
@@ -160,8 +400,8 @@ impl VolumeIndex {
         let mut depth = 0usize;
 
         while cur != ROOT_FRN && depth < 64 {
-            let node = self.entries.get(&cur)?;
-            parts.push(&node.name);
+            let node = self.dirs.get(&cur)?;
+            parts.push(arena_slice(&self.arena, node.name_off, node.name_len));
             let parent = node.parent_frn;
             if parent == cur {
                 break;
@@ -185,13 +425,13 @@ impl VolumeIndex {
         Some(out)
     }
 
-    /// Reconstructs full Windows path (`C:\Dir\File.ext`) for any `FlatEntry` using only directory nodes.
-    fn build_entry_full_path(&self, entry: &FlatEntry) -> Option<String> {
+    /// Reconstructs full Windows path (`C:\Dir\File.ext`) for any `CompactEntry` using only directory nodes.
+    fn build_entry_full_path(&self, entry: &CompactEntry) -> Option<String> {
         let mut dir = self.build_dir_path(entry.parent_frn)?;
         if !dir.ends_with('\\') {
             dir.push('\\');
         }
-        dir.push_str(&entry.name);
+        dir.push_str(self.entry_name(entry));
         Some(dir)
     }
 }
@@ -480,17 +720,25 @@ impl NtfsIndexer {
                 let mut vol_verified = 0usize;
                 let mut scanned = 0usize;
                 for entry in &vol.flat {
+                    if entry.is_deleted() {
+                        continue;
+                    }
                     scanned += 1;
                     if (scanned & 0x7FF) == 0 && cancel_gen.load(Ordering::Relaxed) != expected_gen {
                         return None;
                     }
 
+                    let e_name = vol.entry_name(entry);
+                    let e_lower = vol.entry_lower(entry);
+                    let e_pinyin = vol.entry_pinyin(entry);
+                    let e_is_dir = entry.is_dir();
+
                     let Some(score) = parsed.fast_match_name_stage(
-                        &entry.name,
-                        &entry.name_lower,
-                        &entry.pinyin_initials,
+                        e_name,
+                        e_lower,
+                        e_pinyin,
                         entry.letter_mask,
-                        entry.is_dir,
+                        e_is_dir,
                     ) else {
                         continue;
                     };
@@ -532,21 +780,21 @@ impl NtfsIndexer {
                         if *unsatisfied_mask != 0
                             && !parsed.can_name_complete_path_terms(
                                 *unsatisfied_mask,
-                                &entry.name,
-                                &entry.name_lower,
-                                &entry.pinyin_initials,
+                                e_name,
+                                e_lower,
+                                e_pinyin,
                                 entry.letter_mask,
                             )
                         {
                             continue;
                         }
                         let mut full =
-                            String::with_capacity(dir_path.len() + 1 + entry.name.len());
+                            String::with_capacity(dir_path.len() + 1 + e_name.len());
                         full.push_str(dir_path);
                         if !dir_path.ends_with('\\') {
                             full.push('\\');
                         }
-                        full.push_str(&entry.name);
+                        full.push_str(e_name);
                         if !parsed.match_path_stage(&full) {
                             continue;
                         }
@@ -558,7 +806,7 @@ impl NtfsIndexer {
                         full
                     };
 
-                    if ignore.is_excluded(&full_path, entry.is_dir) {
+                    if ignore.is_excluded(&full_path, e_is_dir) {
                         continue;
                     }
                     if parsed.needs_metadata() {
@@ -587,7 +835,7 @@ impl NtfsIndexer {
                         path: full_path,
                         name,
                         parent_dir,
-                        is_dir: entry.is_dir,
+                        is_dir: e_is_dir,
                         pinned,
                         usage_count,
                         match_score: score,
@@ -653,7 +901,7 @@ fn run_indexer_loop(
             vol.rebuild_flat();
             if let Ok(mut guard) = snapshot.write() {
                 guard.volumes.push(vol);
-                let total: usize = guard.volumes.iter().map(|v| v.flat.len()).sum();
+                let total: usize = guard.volumes.iter().map(|v| v.live_count).sum();
                 indexed_count.store(total, Ordering::Release);
             }
             if let Some(c) = cursor {
@@ -664,6 +912,8 @@ fn run_indexer_loop(
     }
 
     indexing.store(false, Ordering::Release);
+    // Reclaim transient MFT enumeration staging pages right after compaction completes.
+    crate::system::trim_process_working_set();
     notify();
 
     // Phase 2: Lightweight continuous USN journal incremental polling (~450ms cadence).
@@ -732,7 +982,7 @@ fn run_indexer_loop(
 
         if any_changed {
             if let Ok(guard) = snapshot.read() {
-                let total: usize = guard.volumes.iter().map(|v| v.flat.len()).sum();
+                let total: usize = guard.volumes.iter().map(|v| v.live_count).sum();
                 indexed_count.store(total, Ordering::Release);
             }
             notify();
@@ -925,9 +1175,9 @@ fn scan_ntfs_volume(
                 let is_dir = (rec.FileAttributes & FILE_ATTRIBUTE_DIRECTORY.0) != 0;
 
                 if !is_ntfs_metafile(parent48, &name) {
-                    vol.entries.insert(
+                    vol.scan_staging.insert(
                         frn48,
-                        FrnNode {
+                        RawScanNode {
                             parent_frn: parent48,
                             name,
                             is_dir,
@@ -1022,7 +1272,7 @@ fn poll_usn_changes(
         }
 
         let mut offset = size_of::<i64>();
-        let mut ops: Vec<(u64, Option<FrnNode>)> = Vec::new();
+        let mut ops: Vec<(u64, Option<RawScanNode>)> = Vec::new();
         while let Some((rec_len, rec, name_opt)) = parse_usn_v2_record(buf, offset, limit) {
             if rec.MajorVersion == 2 {
                 let frn48 = rec.FileReferenceNumber & FRN_MASK;
@@ -1036,7 +1286,7 @@ fn poll_usn_changes(
                             let is_dir = (rec.FileAttributes & FILE_ATTRIBUTE_DIRECTORY.0) != 0;
                             ops.push((
                                 frn48,
-                                Some(FrnNode {
+                                Some(RawScanNode {
                                     parent_frn: parent48,
                                     name,
                                     is_dir,
@@ -1159,4 +1409,101 @@ pub fn stat_file_metadata(path: &str) -> (Option<u64>, Option<u64>) {
         | u64::from(info.ftLastWriteTime.dwLowDateTime);
     let unix_secs = (ft / 10_000_000).checked_sub(11_644_473_600);
     (size, unix_secs)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compact_volume_index_dedups_strings_and_handles_live_updates() {
+        let mut vol = VolumeIndex::new('D');
+        vol.scan_staging.insert(
+            100,
+            RawScanNode {
+                parent_frn: ROOT_FRN,
+                name: "Projects".into(),
+                is_dir: true,
+            },
+        );
+        vol.scan_staging.insert(
+            200,
+            RawScanNode {
+                parent_frn: 100,
+                name: "readme.md".into(),
+                is_dir: false,
+            },
+        );
+        vol.scan_staging.insert(
+            150,
+            RawScanNode {
+                parent_frn: 100,
+                name: "项目笔记.txt".into(),
+                is_dir: false,
+            },
+        );
+        vol.rebuild_flat();
+
+        assert!(vol.scan_staging.is_empty());
+        assert_eq!(vol.live_count, 3);
+        assert_eq!(vol.sorted_len, 3);
+        assert!(vol.live_index.is_empty());
+
+        // Verify lowercase deduplication for already-lowercase ASCII filename.
+        let readme_idx = vol.find_flat_idx(200).unwrap();
+        let readme = vol.flat[readme_idx];
+        assert_eq!(readme.name_off, readme.lower_off);
+        assert_eq!(readme.pinyin_len, 0);
+        assert_eq!(
+            vol.build_entry_full_path(&readme).as_deref(),
+            Some(r"D:\Projects\readme.md")
+        );
+
+        // Verify Chinese pinyin indexing and path reconstruction.
+        let note_idx = vol.find_flat_idx(150).unwrap();
+        let note = vol.flat[note_idx];
+        assert!(note.pinyin_len > 0);
+        assert_eq!(
+            vol.build_entry_full_path(&note).as_deref(),
+            Some(r"D:\Projects\项目笔记.txt")
+        );
+
+        // Live rename existing sorted entry, insert new entry, remove entry, and compact.
+        vol.upsert_live(
+            200,
+            RawScanNode {
+                parent_frn: 100,
+                name: "README.MD".into(),
+                is_dir: false,
+            },
+        );
+        vol.upsert_live(
+            300,
+            RawScanNode {
+                parent_frn: 100,
+                name: "new_file.rs".into(),
+                is_dir: false,
+            },
+        );
+        vol.remove_live(150);
+        assert_eq!(vol.live_count, 3);
+        assert!(vol.flat[vol.find_flat_idx(150).unwrap()].is_deleted());
+
+        let arena_before = vol.arena.len();
+        vol.compact_arena();
+        assert_eq!(vol.live_count, 3);
+        assert_eq!(vol.flat.len(), 3);
+        assert_eq!(vol.sorted_len, 3);
+        assert!(vol.live_index.is_empty());
+        assert_eq!(vol.dead_arena_bytes, 0);
+        assert!(vol.arena.len() < arena_before);
+
+        let renamed = vol.flat[vol.find_flat_idx(200).unwrap()];
+        assert_eq!(vol.entry_lower(&renamed), "readme.md");
+        assert_ne!(renamed.name_off, renamed.lower_off);
+        assert_eq!(
+            vol.build_entry_full_path(&renamed).as_deref(),
+            Some(r"D:\Projects\README.MD")
+        );
+    }
 }
