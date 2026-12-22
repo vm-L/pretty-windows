@@ -35,6 +35,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 const SHELL_CMD_FIRST: u32 = 100;
 const SHELL_CMD_LAST: u32 = 0x7FFF;
 const CMIC_MASK_UNICODE: u32 = 0x0000_4000;
+const CMIC_MASK_ASYNCOK: u32 = 0x0010_0000;
 
 fn to_wide_null(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -224,7 +225,7 @@ pub fn show_native_context_menu(
             let offset = (cmd_id - SHELL_CMD_FIRST) as usize;
             let invoke = CMINVOKECOMMANDINFOEX {
                 cbSize: size_of::<CMINVOKECOMMANDINFOEX>() as u32,
-                fMask: CMIC_MASK_UNICODE | CMIC_MASK_PTINVOKE,
+                fMask: CMIC_MASK_UNICODE | CMIC_MASK_PTINVOKE | CMIC_MASK_ASYNCOK,
                 hwnd,
                 lpVerb: PCSTR(offset as *const u8),
                 lpVerbW: PCWSTR(offset as *const u16),

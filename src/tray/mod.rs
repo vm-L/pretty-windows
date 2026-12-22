@@ -35,8 +35,8 @@ mod win {
     use crate::monitorbar::MonitorBarInstance;
     use crate::system::{
         allow_window_message_uipi, clear_overflow_notify_pending, is_autostart_enabled,
-        is_elevated_autostart_task_enabled, is_light_taskbar, is_process_elevated,
-        set_autostart_enabled_mode, system_accent_color, OverflowEventHook,
+        is_light_taskbar, is_process_elevated, set_autostart_enabled_mode, system_accent_color,
+        OverflowEventHook,
     };
     use crate::taskbar::{TaskbarController, TaskbarStyle};
     use crate::ui::{GlassSurfaceStyle, POPUP_FLOW_INTERVAL_MS};
@@ -86,6 +86,22 @@ mod win {
     const WM_APP_TRAY_OVERFLOW_CHANGED: u32 = WM_APP + 29;
     const WM_APP_TRAY_SYNC_MENU: u32 = WM_APP + 32;
 
+    const WM_POWERBROADCAST_MSG: u32 = 0x0218;
+    const PBT_APMSUSPEND: usize = 0x0004;
+    const PBT_APMRESUMESUSPEND: usize = 0x0007;
+    const PBT_APMRESUMEAUTOMATIC: usize = 0x0012;
+
+    const WM_WTSSESSION_CHANGE_MSG: u32 = 0x02B1;
+    const WTS_SESSION_LOCK: usize = 0x7;
+    const WTS_SESSION_UNLOCK: usize = 0x8;
+    const NOTIFY_FOR_THIS_SESSION: u32 = 0;
+
+    #[link(name = "wtsapi32")]
+    extern "system" {
+        fn WTSRegisterSessionNotification(hwnd: HWND, dw_flags: u32) -> windows::Win32::Foundation::BOOL;
+        fn WTSUnRegisterSessionNotification(hwnd: HWND) -> windows::Win32::Foundation::BOOL;
+    }
+
     static TASKBAR_CREATED_MSG: AtomicU32 = AtomicU32::new(0);
 
     struct TrayHostState {
@@ -112,6 +128,8 @@ mod win {
         started_at: Instant,
         click_filter: TrayClickFilter,
         folder_picker_open: bool,
+        session_locked: bool,
+        wts_registered: bool,
         cleaned_up: bool,
     }
 
@@ -123,6 +141,10 @@ mod win {
             self.cleaned_up = true;
             unsafe {
                 let _ = KillTimer(self.hwnd, TIMER_TASKBAR_MAINTAIN_ID);
+                if self.wts_registered && !self.hwnd.is_invalid() {
+                    let _ = WTSUnRegisterSessionNotification(self.hwnd);
+                    self.wts_registered = false;
+                }
             }
             self.mediabar.take();
             self.monitorbar.take();
@@ -196,13 +218,9 @@ mod win {
                 );
                 let (tray_icon, tray_icon_owned) = load_app_icon(tray_icon_size_for_dpi(dpi), false);
                 let tray_icon_registered = register_tray_icon(hwnd, tray_icon);
-                // If running elevated (even without FileSearcher) and autostart is currently stuck
-                // on HKCU Run, upgrade it to the UAC-free elevated scheduled task off the UI thread.
-                if !file_searcher.is_config_enabled()
-                    && is_process_elevated()
-                    && is_autostart_enabled()
-                    && !is_elevated_autostart_task_enabled()
-                {
+                // When running elevated with autostart enabled, upgrade any legacy HKCU Run entry
+                // and refresh the elevated scheduled task (exe path + updated XML) off the UI thread.
+                if is_process_elevated() && is_autostart_enabled() {
                     let host_raw = hwnd.0 as isize;
                     std::thread::spawn(move || {
                         let _ = set_autostart_enabled_mode(true, true);
@@ -222,6 +240,10 @@ mod win {
                 overflow_hook.refresh_for_shell_host_pid(taskbar.shell_host_pid());
                 overflow_hook.refresh_for_start_menu_pid(taskbar.start_menu_pid());
                 overflow_hook.refresh_for_search_host_pid(taskbar.search_host_pid());
+
+                let wts_registered =
+                    WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION).as_bool();
+                crate::system::prewarm_shell_launcher();
 
                 let mut host = Self {
                     hwnd,
@@ -247,6 +269,8 @@ mod win {
                     started_at: Instant::now(),
                     click_filter: TrayClickFilter::default(),
                     folder_picker_open: false,
+                    session_locked: false,
+                    wts_registered,
                     cleaned_up: false,
                 };
                 host.sync_taskbar_timer();
@@ -254,10 +278,20 @@ mod win {
             }
         }
 
+        fn on_session_lock_changed(&mut self, locked: bool) {
+            self.session_locked = locked;
+            self.sync_taskbar_timer();
+            if !locked {
+                crate::system::prewarm_shell_launcher();
+                self.deskbox.on_session_unlocked();
+            }
+        }
+
         fn sync_taskbar_timer(&mut self) {
-            let need_timer = !self.tray_icon_registered
-                || self.taskbar.needs_timer()
-                || self.deskbox.needs_timer();
+            let need_timer = !self.session_locked
+                && (!self.tray_icon_registered
+                    || self.taskbar.needs_timer()
+                    || self.deskbox.needs_timer());
             let need_fast = self.taskbar.needs_fast_tick() || self.deskbox.needs_fast_tick();
             let desired = if !need_timer {
                 0
@@ -690,10 +724,9 @@ mod win {
                         let _ = PostMessageW(hwnd, msg, wparam, lparam);
                         None
                     };
-                    // Launch Notepad completely OUTSIDE `RefMut<TrayHostState>` so COM/DDE message pumping
-                    // during `ShellExecuteW` can never collide with `TrayHostState`.
+                    // Launch Notepad completely OUTSIDE `RefMut<TrayHostState>` on the STA launcher thread.
                     if let Some(ignore_path) = launch_ignore {
-                        let _ = crate::system::launch_notepad_deelevated(&ignore_path);
+                        crate::system::launch_notepad_deelevated_async(&ignore_path);
                     }
                 }
                 LRESULT(0)
@@ -893,6 +926,29 @@ mod win {
                     state.deskbox.on_display_change();
                 }
                 LRESULT(0)
+            }
+            WM_WTSSESSION_CHANGE_MSG => {
+                if wparam.0 == WTS_SESSION_LOCK || wparam.0 == WTS_SESSION_UNLOCK {
+                    let locked = wparam.0 == WTS_SESSION_LOCK;
+                    if let Ok(mut state) = rc.try_borrow_mut() {
+                        state.on_session_lock_changed(locked);
+                    } else {
+                        let _ = PostMessageW(hwnd, msg, wparam, lparam);
+                    }
+                }
+                LRESULT(0)
+            }
+            WM_POWERBROADCAST_MSG => {
+                if wparam.0 == PBT_APMSUSPEND {
+                    if let Ok(mut state) = rc.try_borrow_mut() {
+                        state.on_session_lock_changed(true);
+                    }
+                } else if wparam.0 == PBT_APMRESUMEAUTOMATIC || wparam.0 == PBT_APMRESUMESUSPEND {
+                    if let Ok(mut state) = rc.try_borrow_mut() {
+                        state.on_session_lock_changed(false);
+                    }
+                }
+                LRESULT(1)
             }
             WM_ENDSESSION => {
                 if wparam.0 != 0 {

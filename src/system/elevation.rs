@@ -1,34 +1,52 @@
 //! Process elevation inspection, UAC relaunch, Explorer-token de-elevated launching,
 //! and Task Scheduler highest-privilege autostart management.
 
+use std::collections::VecDeque;
 use std::io::Write;
 use std::mem::size_of;
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
-use windows::core::{w, PCWSTR, PWSTR};
+use windows::core::{w, Interface, BSTR, PCWSTR, PWSTR, VARIANT};
 use windows::Win32::Foundation::{
     CloseHandle, GetLastError, LocalFree, ERROR_ACCESS_DENIED, HANDLE, HLOCAL, HWND,
+    RPC_E_CHANGED_MODE, S_FALSE, S_OK, WAIT_OBJECT_0,
 };
 use windows::Win32::Security::Authorization::ConvertSidToStringSidW;
 use windows::Win32::Security::{
-    DuplicateTokenEx, GetTokenInformation, SecurityImpersonation, TokenElevation, TokenPrimary,
-    TokenUser, TOKEN_ADJUST_DEFAULT, TOKEN_ADJUST_SESSIONID, TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE,
-    TOKEN_ELEVATION, TOKEN_QUERY, TOKEN_USER,
+    DuplicateTokenEx, GetTokenInformation, LookupAccountSidW, SecurityImpersonation,
+    TokenElevation, TokenPrimary, TokenUser, PSID, SID_NAME_USE, TOKEN_ADJUST_DEFAULT,
+    TOKEN_ADJUST_SESSIONID, TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE, TOKEN_ELEVATION, TOKEN_QUERY,
+    TOKEN_USER,
+};
+use windows::Win32::System::Com::{
+    CoCreateInstance, CoInitializeEx, CoUninitialize, IDispatch, IServiceProvider,
+    CLSCTX_INPROC_SERVER, CLSCTX_LOCAL_SERVER, COINIT_APARTMENTTHREADED, COINIT_MULTITHREADED,
 };
 use windows::Win32::System::Registry::{
     RegCloseKey, RegOpenKeyExW, HKEY, HKEY_LOCAL_MACHINE, KEY_READ,
 };
 use windows::Win32::System::SystemInformation::{GetSystemDirectoryW, GetWindowsDirectoryW};
-use windows::Win32::System::Threading::{
-    CreateProcessW, CreateProcessWithTokenW, GetCurrentProcess, OpenMutexW, OpenProcess,
-    OpenProcessToken, WaitForSingleObject, CREATE_NO_WINDOW, LOGON_WITH_PROFILE,
-    PROCESS_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION, STARTF_USESHOWWINDOW, STARTUPINFOW,
+use windows::Win32::System::TaskScheduler::{
+    ITaskFolder, ITaskService, TaskScheduler, TASK_CREATE_OR_UPDATE, TASK_LOGON_INTERACTIVE_TOKEN,
 };
-use windows::Win32::UI::Shell::ShellExecuteW;
+use windows::Win32::System::Threading::{
+    CreateEventW, CreateProcessW, CreateProcessWithTokenW, GetCurrentProcess, OpenMutexW,
+    OpenProcess, OpenProcessToken, SetEvent, WaitForSingleObject, CREATE_NO_WINDOW,
+    CREATE_PROCESS_LOGON_FLAGS, INFINITE, PROCESS_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION,
+    STARTF_USESHOWWINDOW, STARTUPINFOW,
+};
+use windows::Win32::UI::Shell::{
+    IShellBrowser, IShellDispatch2, IShellFolderViewDual, IShellWindows, ShellExecuteExW,
+    ShellExecuteW, ShellWindows, SEE_MASK_ASYNCOK, SEE_MASK_FLAG_LOG_USAGE, SHELLEXECUTEINFOW,
+    SID_STopLevelBrowser, SVGIO_BACKGROUND, SWC_DESKTOP, SWFO_NEEDDISPATCH,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
-    ChangeWindowMessageFilterEx, FindWindowW, GetShellWindow, GetWindowThreadProcessId,
-    MSGFLT_ALLOW, SW_SHOWNORMAL, WM_COPYDATA, WM_DROPFILES,
+    AllowSetForegroundWindow, ChangeWindowMessageFilterEx, DispatchMessageW, FindWindowW,
+    GetShellWindow, GetWindowThreadProcessId, MsgWaitForMultipleObjectsEx, PeekMessageW,
+    TranslateMessage, ASFW_ANY, MSG, MSGFLT_ALLOW, MWMO_INPUTAVAILABLE, PM_REMOVE, QS_ALLINPUT,
+    SW_SHOWNORMAL, WM_COPYDATA, WM_DROPFILES,
 };
 
 pub const SINGLE_INSTANCE_MUTEX_NAME: PCWSTR = w!("Local\\PrettyWindows_SingleInstance_Mutex");
@@ -206,13 +224,285 @@ pub fn relaunch_elevated() -> bool {
     }
 }
 
-/// Opens a file/folder or launches an executable using the non-elevated Explorer desktop user token
-/// when running elevated (falls back to normal `ShellExecuteW` when already non-elevated).
-pub fn open_path_deelevated(path: &str) -> bool {
-    if !is_process_elevated() {
-        return shell_execute_open(path, None);
+enum ShellLaunchJob {
+    Prewarm,
+    OpenPath(String),
+    OpenContainingFolder(String),
+    OpenNotepad(PathBuf),
+}
+
+struct WakeEvent(HANDLE);
+
+unsafe impl Send for WakeEvent {}
+unsafe impl Sync for WakeEvent {}
+
+impl WakeEvent {
+    fn new() -> Option<Self> {
+        unsafe { CreateEventW(None, false, false, None).ok().map(Self) }
     }
-    // Delegate via trusted absolute `%SystemRoot%\explorer.exe` under medium-integrity Explorer token.
+
+    fn signal(&self) {
+        if !self.0.is_invalid() {
+            unsafe {
+                let _ = SetEvent(self.0);
+            }
+        }
+    }
+
+    fn handle(&self) -> HANDLE {
+        self.0
+    }
+}
+
+impl Drop for WakeEvent {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+            self.0 = HANDLE::default();
+        }
+    }
+}
+
+struct ShellLauncherQueue {
+    jobs: Mutex<VecDeque<ShellLaunchJob>>,
+    wake: WakeEvent,
+}
+
+impl ShellLauncherQueue {
+    fn push(&self, job: ShellLaunchJob) {
+        if let Ok(mut q) = self.jobs.lock() {
+            match job {
+                ShellLaunchJob::Prewarm => {
+                    if q.iter().any(|j| matches!(j, ShellLaunchJob::Prewarm)) {
+                        return;
+                    }
+                    q.push_back(job);
+                }
+                user_job => {
+                    // Drop any queued background Prewarm so user-initiated opens run immediately.
+                    q.retain(|j| !matches!(j, ShellLaunchJob::Prewarm));
+                    q.push_back(user_job);
+                }
+            }
+        }
+        self.wake.signal();
+    }
+}
+
+unsafe fn pump_sta_messages() {
+    let mut msg = MSG::default();
+    while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+        let _ = TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+}
+
+static SHELL_LAUNCHER: OnceLock<Option<Arc<ShellLauncherQueue>>> = OnceLock::new();
+
+fn shell_launcher_queue() -> Option<&'static Arc<ShellLauncherQueue>> {
+    SHELL_LAUNCHER
+        .get_or_init(|| {
+            let wake = WakeEvent::new()?;
+            let shared = Arc::new(ShellLauncherQueue {
+                jobs: Mutex::new(VecDeque::new()),
+                wake,
+            });
+            let worker_shared = Arc::clone(&shared);
+            std::thread::Builder::new()
+                .name("ShellLauncher".into())
+                .spawn(move || unsafe {
+                    let com_ok = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
+                    let wake_handle = worker_shared.wake.handle();
+                    loop {
+                        pump_sta_messages();
+                        let next = worker_shared
+                            .jobs
+                            .lock()
+                            .ok()
+                            .and_then(|mut q| q.pop_front());
+                        let Some(job) = next else {
+                            // Pump STA COM/DDE/broadcast messages continuously while idle so this
+                            // thread's hidden COM/Shell windows never stall `HWND_BROADCAST`.
+                            let handles = [wake_handle];
+                            let wait = MsgWaitForMultipleObjectsEx(
+                                Some(&handles),
+                                INFINITE,
+                                QS_ALLINPUT,
+                                MWMO_INPUTAVAILABLE,
+                            );
+                            if wait == WAIT_OBJECT_0 || wait.0 == WAIT_OBJECT_0.0 + 1 {
+                                pump_sta_messages();
+                                continue;
+                            }
+                            break;
+                        };
+                        match job {
+                            ShellLaunchJob::Prewarm => {
+                                prewarm_desktop_shell_dispatch();
+                            }
+                            ShellLaunchJob::OpenPath(path) => {
+                                let _ = open_path_deelevated(&path);
+                            }
+                            ShellLaunchJob::OpenContainingFolder(path) => {
+                                let _ = open_containing_folder_deelevated(&path);
+                            }
+                            ShellLaunchJob::OpenNotepad(path) => {
+                                let _ = launch_notepad_deelevated(&path);
+                            }
+                        }
+                    }
+                    pump_sta_messages();
+                    if com_ok {
+                        CoUninitialize();
+                    }
+                })
+                .ok()?;
+            Some(shared)
+        })
+        .as_ref()
+}
+
+/// Touches Explorer's desktop `IShellWindows` COM link asynchronously (called on startup and
+/// after session unlock/resume) so the first file open never stalls on cold COM/RPC startup.
+pub fn prewarm_shell_launcher() {
+    if let Some(q) = shell_launcher_queue() {
+        q.push(ShellLaunchJob::Prewarm);
+    }
+}
+
+/// Non-blocking wrapper around `open_path_deelevated` running on the persistent pumping STA
+/// `ShellLauncher` worker thread so UI painting and message dispatch never stall on Shell I/O.
+pub fn open_path_deelevated_async(path: &str) {
+    if path.is_empty() {
+        return;
+    }
+    unsafe {
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
+    }
+    if let Some(q) = shell_launcher_queue() {
+        q.push(ShellLaunchJob::OpenPath(path.to_string()));
+    } else {
+        let _ = open_path_deelevated(path);
+    }
+}
+
+/// Non-blocking wrapper around `open_containing_folder_deelevated`.
+pub fn open_containing_folder_deelevated_async(path: &str) {
+    if path.is_empty() {
+        return;
+    }
+    unsafe {
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
+    }
+    if let Some(q) = shell_launcher_queue() {
+        q.push(ShellLaunchJob::OpenContainingFolder(path.to_string()));
+    } else {
+        let _ = open_containing_folder_deelevated(path);
+    }
+}
+
+/// Non-blocking wrapper around `launch_notepad_deelevated`.
+pub fn launch_notepad_deelevated_async(file_path: &Path) {
+    unsafe {
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
+    }
+    if let Some(q) = shell_launcher_queue() {
+        q.push(ShellLaunchJob::OpenNotepad(file_path.to_path_buf()));
+    } else {
+        let _ = launch_notepad_deelevated(file_path);
+    }
+}
+
+/// Connects to the already-running medium-integrity `explorer.exe` desktop shell via
+/// `IShellWindows(SWC_DESKTOP) -> IShellDispatch2` (Microsoft's documented unelevated launch path).
+/// Avoids waking the `SecLogon` service, `ProfSvc` profile RPCs, or spawning helper `explorer.exe` processes.
+fn query_desktop_shell_dispatch() -> Option<IShellDispatch2> {
+    unsafe {
+        let shell_windows: IShellWindows =
+            CoCreateInstance(&ShellWindows, None, CLSCTX_LOCAL_SERVER).ok()?;
+        let empty = VARIANT::default();
+        let mut hwnd_out: i32 = 0;
+        let disp = shell_windows
+            .FindWindowSW(
+                &empty,
+                &empty,
+                SWC_DESKTOP,
+                &mut hwnd_out,
+                SWFO_NEEDDISPATCH,
+            )
+            .ok()?;
+        let sp: IServiceProvider = disp.cast().ok()?;
+        let browser: IShellBrowser = sp.QueryService(&SID_STopLevelBrowser).ok()?;
+        let view = browser.QueryActiveShellView().ok()?;
+        let bg_disp: IDispatch = view.GetItemObject(SVGIO_BACKGROUND).ok()?;
+        let folder_view: IShellFolderViewDual = bg_disp.cast().ok()?;
+        let app_disp = folder_view.Application().ok()?;
+        app_disp.cast().ok()
+    }
+}
+
+fn prewarm_desktop_shell_dispatch() {
+    if is_process_elevated() {
+        let _ = query_desktop_shell_dispatch();
+    }
+}
+
+fn shell_execute_via_desktop_explorer(
+    file: &str,
+    params: Option<&str>,
+    working_dir: Option<&str>,
+    operation: Option<&str>,
+    show_cmd: i32,
+) -> bool {
+    let Some(shell_disp) = query_desktop_shell_dispatch() else {
+        return false;
+    };
+    let v_args = params.map(VARIANT::from).unwrap_or_default();
+    let v_dir = working_dir.map(VARIANT::from).unwrap_or_default();
+    let v_op = operation.map(VARIANT::from).unwrap_or_default();
+    let v_show = VARIANT::from(show_cmd);
+    unsafe {
+        shell_disp
+            .ShellExecute(&BSTR::from(file), &v_args, &v_dir, &v_op, &v_show)
+            .is_ok()
+    }
+}
+
+fn is_shortcut_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("lnk") || ext.eq_ignore_ascii_case("url"))
+}
+
+/// Opens a file/folder or launches an executable using the non-elevated Explorer desktop shell
+/// when running elevated (falls back to normal `ShellExecuteExW` when already non-elevated).
+pub fn open_path_deelevated(path: &str) -> bool {
+    let path_obj = Path::new(path);
+    // Preserve `.lnk` / `.url` shortcuts' own configured "Start in" working directory.
+    let parent_dir = (!is_shortcut_path(path_obj) && path_obj.is_file())
+        .then(|| {
+            path_obj
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .map(|p| p.to_string_lossy().into_owned())
+        })
+        .flatten();
+    if !is_process_elevated() {
+        return shell_execute_open(path, None, parent_dir.as_deref());
+    }
+    // Primary fast path: delegate directly to the running medium-integrity `explorer.exe` via COM.
+    if shell_execute_via_desktop_explorer(
+        path,
+        None,
+        parent_dir.as_deref(),
+        None,
+        SW_SHOWNORMAL.0,
+    ) {
+        return true;
+    }
+    // Fallback: spawn trusted `%SystemRoot%\explorer.exe` under medium-integrity Explorer token.
     let explorer = windows_exe("explorer.exe");
     let cmd = format!(
         "{} {}",
@@ -222,7 +512,7 @@ pub fn open_path_deelevated(path: &str) -> bool {
     if launch_with_explorer_token(&explorer, &cmd, SW_SHOWNORMAL.0 as u16) {
         return true;
     }
-    shell_execute_open(path, None)
+    shell_execute_open(path, None, parent_dir.as_deref())
 }
 
 /// Opens Explorer with `path` selected (de-elevated when running as administrator).
@@ -230,12 +520,21 @@ pub fn open_containing_folder_deelevated(path: &str) -> bool {
     let explorer = windows_exe("explorer.exe");
     let select_arg = format!("/select,{}", quote_windows_arg(path));
     if is_process_elevated() {
+        if shell_execute_via_desktop_explorer(
+            &explorer,
+            Some(&select_arg),
+            None,
+            Some("open"),
+            SW_SHOWNORMAL.0,
+        ) {
+            return true;
+        }
         let cmd = format!("{} {}", quote_windows_arg(&explorer), select_arg);
         if launch_with_explorer_token(&explorer, &cmd, SW_SHOWNORMAL.0 as u16) {
             return true;
         }
     }
-    shell_execute_open(&explorer, Some(&select_arg))
+    shell_execute_open(&explorer, Some(&select_arg), None)
 }
 
 /// Launches Windows Notepad (`%SystemRoot%\System32\notepad.exe`) to edit `file_path`,
@@ -245,30 +544,41 @@ pub fn launch_notepad_deelevated(file_path: &Path) -> bool {
     let path_str = file_path.to_string_lossy();
     let quoted_path = quote_windows_arg(&path_str);
     if is_process_elevated() {
+        if shell_execute_via_desktop_explorer(
+            &notepad,
+            Some(&quoted_path),
+            None,
+            Some("open"),
+            SW_SHOWNORMAL.0,
+        ) {
+            return true;
+        }
         let cmd = format!("{} {}", quote_windows_arg(&notepad), quoted_path);
         if launch_with_explorer_token(&notepad, &cmd, SW_SHOWNORMAL.0 as u16) {
             return true;
         }
     }
-    shell_execute_open(&notepad, Some(&quoted_path))
+    shell_execute_open(&notepad, Some(&quoted_path), None)
 }
 
-fn shell_execute_open(file: &str, params: Option<&str>) -> bool {
+fn shell_execute_open(file: &str, params: Option<&str>, working_dir: Option<&str>) -> bool {
     let file_w = to_wide_null(file);
     let params_w = params.map(to_wide_null);
-    unsafe {
-        let res = ShellExecuteW(
-            None,
-            w!("open"),
-            PCWSTR(file_w.as_ptr()),
-            params_w
-                .as_ref()
-                .map_or(PCWSTR::null(), |v| PCWSTR(v.as_ptr())),
-            None,
-            SW_SHOWNORMAL,
-        );
-        (res.0 as isize) > 32
-    }
+    let dir_w = working_dir.map(to_wide_null);
+    let mut sei = SHELLEXECUTEINFOW {
+        cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_ASYNCOK | SEE_MASK_FLAG_LOG_USAGE,
+        lpFile: PCWSTR(file_w.as_ptr()),
+        lpParameters: params_w
+            .as_ref()
+            .map_or(PCWSTR::null(), |v| PCWSTR(v.as_ptr())),
+        lpDirectory: dir_w
+            .as_ref()
+            .map_or(PCWSTR::null(), |v| PCWSTR(v.as_ptr())),
+        nShow: SW_SHOWNORMAL.0,
+        ..Default::default()
+    };
+    unsafe { ShellExecuteExW(&mut sei).is_ok() }
 }
 
 /// Launches `app_path` / `command_line` with the medium-integrity primary token duplicated
@@ -322,9 +632,11 @@ fn launch_with_explorer_token(app_path: &str, command_line: &str, show_cmd: u16)
             ..Default::default()
         };
         let mut pi = PROCESS_INFORMATION::default();
+        // Pass dwLogonFlags = 0 (skip LOGON_WITH_PROFILE): Explorer's interactive user profile
+        // hive is already loaded in memory, avoiding slow ProfSvc RPCs after long idle/lock.
         let created = CreateProcessWithTokenW(
             primary_token,
-            LOGON_WITH_PROFILE,
+            CREATE_PROCESS_LOGON_FLAGS(0),
             PCWSTR(app_w.as_ptr()),
             PWSTR(cmd_w.as_mut_ptr()),
             Default::default(),
@@ -380,22 +692,129 @@ fn run_schtasks(args: &str) -> Option<u32> {
     }
 }
 
-/// Returns `true` when the highest-privilege Task Scheduler autostart task exists.
-/// Uses an instant read-only TaskCache registry lookup (zero subprocess spawn on the UI thread).
-pub fn is_elevated_autostart_task_enabled() -> bool {
-    unsafe {
-        let mut hkey = HKEY::default();
-        if RegOpenKeyExW(HKEY_LOCAL_MACHINE, TASK_CACHE_TREE_KEY, 0, KEY_READ, &mut hkey).0 == 0 {
-            let _ = RegCloseKey(hkey);
-            true
+const HRESULT_FILE_NOT_FOUND: u32 = 0x8007_0002;
+
+struct ComMtaGuard {
+    uninit: bool,
+}
+
+impl ComMtaGuard {
+    fn enter() -> Option<Self> {
+        let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        if hr == S_OK || hr == S_FALSE {
+            Some(Self { uninit: true })
+        } else if hr == RPC_E_CHANGED_MODE {
+            // Thread already initialized COM (e.g. main STA); do not uninitialize on drop.
+            Some(Self { uninit: false })
         } else {
-            false
+            None
         }
     }
 }
 
-/// Returns the current interactive user's SID string (e.g. `"S-1-5-21-..."`) from the process token.
-fn current_user_sid_string() -> Option<String> {
+impl Drop for ComMtaGuard {
+    fn drop(&mut self) {
+        if self.uninit {
+            unsafe {
+                CoUninitialize();
+            }
+        }
+    }
+}
+
+fn connect_root_task_folder() -> Option<(ComMtaGuard, ITaskFolder)> {
+    let guard = ComMtaGuard::enter()?;
+    let folder = unsafe {
+        let service: ITaskService =
+            CoCreateInstance(&TaskScheduler, None, CLSCTX_INPROC_SERVER).ok()?;
+        let empty = VARIANT::default();
+        service.Connect(&empty, &empty, &empty, &empty).ok()?;
+        service.GetFolder(&BSTR::from("\\")).ok()?
+    };
+    Some((guard, folder))
+}
+
+/// Returns `true` when the highest-privilege Task Scheduler autostart task exists and is enabled.
+/// Uses the native `ITaskService` COM API first, falling back to a read-only `TaskCache\Tree`
+/// lookup (treating `ERROR_ACCESS_DENIED` as an existing protected task on non-elevated runs).
+pub fn is_elevated_autostart_task_enabled() -> bool {
+    if let Some((_com, folder)) = connect_root_task_folder() {
+        match unsafe { folder.GetTask(&BSTR::from(ELEVATED_TASK_NAME)) } {
+            Ok(task) => {
+                return unsafe { task.Enabled() }.map(|v| v.as_bool()).unwrap_or(true);
+            }
+            Err(err) if (err.code().0 as u32) == HRESULT_FILE_NOT_FOUND => {
+                return false;
+            }
+            Err(_) => {}
+        }
+    }
+
+    unsafe {
+        let mut hkey = HKEY::default();
+        let res = RegOpenKeyExW(HKEY_LOCAL_MACHINE, TASK_CACHE_TREE_KEY, 0, KEY_READ, &mut hkey);
+        if res.0 == 0 {
+            let _ = RegCloseKey(hkey);
+            true
+        } else {
+            res == ERROR_ACCESS_DENIED
+        }
+    }
+}
+
+fn lookup_sid_account_name(sid: PSID) -> Option<String> {
+    unsafe {
+        let mut name_len = 0u32;
+        let mut domain_len = 0u32;
+        let mut sid_use = SID_NAME_USE::default();
+        let _ = LookupAccountSidW(
+            PCWSTR::null(),
+            sid,
+            PWSTR::null(),
+            &mut name_len,
+            PWSTR::null(),
+            &mut domain_len,
+            &mut sid_use,
+        );
+        if name_len == 0 {
+            return None;
+        }
+        let mut name_buf = vec![0u16; name_len as usize];
+        let mut domain_buf = vec![0u16; domain_len.max(1) as usize];
+        let mut out_name_len = name_buf.len() as u32;
+        let mut out_domain_len = domain_buf.len() as u32;
+        LookupAccountSidW(
+            PCWSTR::null(),
+            sid,
+            PWSTR(name_buf.as_mut_ptr()),
+            &mut out_name_len,
+            PWSTR(domain_buf.as_mut_ptr()),
+            &mut out_domain_len,
+            &mut sid_use,
+        )
+        .ok()?;
+        let name = String::from_utf16_lossy(&name_buf[..(out_name_len as usize).min(name_buf.len())])
+            .trim_end_matches('\0')
+            .trim()
+            .to_string();
+        if name.is_empty() {
+            return None;
+        }
+        let domain =
+            String::from_utf16_lossy(&domain_buf[..(out_domain_len as usize).min(domain_buf.len())])
+                .trim_end_matches('\0')
+                .trim()
+                .to_string();
+        if domain.is_empty() {
+            Some(name)
+        } else {
+            Some(format!(r"{domain}\{name}"))
+        }
+    }
+}
+
+/// Returns `(sid_string, optional_domain_qualified_account)` for the current process token user.
+fn current_user_identity() -> Option<(String, Option<String>)> {
     unsafe {
         let mut token = HANDLE::default();
         OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).ok()?;
@@ -424,26 +843,48 @@ fn current_user_sid_string() -> Option<String> {
         ConvertSidToStringSidW(user.User.Sid, &mut sid_pwstr).ok()?;
         let sid_str = sid_pwstr.to_string().ok();
         let _ = LocalFree(HLOCAL(sid_pwstr.0.cast()));
-        sid_str.filter(|s| !s.is_empty())
+        let sid = sid_str.filter(|s| !s.is_empty())?;
+        let account = lookup_sid_account_name(user.User.Sid);
+        Some((sid, account))
     }
 }
 
 /// Creates/updates the UAC-free highest-privilege logon task (`PrettyWindowsAutostart`) for `exe_path`.
-/// Binds the current user SID on both `<LogonTrigger>` and `<Principal>` (required by `InteractiveToken`),
-/// writes an exclusive UTF-16LE XML file in `%SystemRoot%\Temp`, and falls back to direct `schtasks` flags
-/// if XML import fails.
+/// Uses the native `ITaskService` COM API first (zero subprocess spawn, zero temp XML file),
+/// falling back to `schtasks.exe /Create /XML` and then direct `schtasks.exe` CLI flags.
 pub fn install_elevated_autostart_task(exe_path: &Path) -> bool {
     let exe_str = exe_path.to_string_lossy();
     let working_dir = exe_path.parent().map(|p| p.to_string_lossy());
 
-    if let Some(user_sid) = current_user_sid_string() {
+    if let Some((user_sid, account_name)) = current_user_identity() {
         let xml = super::build_elevated_autostart_task_xml(
             &exe_str,
             working_dir.as_deref(),
             &user_sid,
+            account_name.as_deref(),
         );
 
-        // Write XML exclusively (`create_new`) inside admin-ACL `%SystemRoot%\Temp` to prevent swap races.
+        // Primary path: register directly via Task Scheduler COM API (`ITaskFolder::RegisterTask`).
+        if let Some((_com, folder)) = connect_root_task_folder() {
+            let empty = VARIANT::default();
+            if let Ok(task) = unsafe {
+                folder.RegisterTask(
+                    &BSTR::from(ELEVATED_TASK_NAME),
+                    &BSTR::from(&xml),
+                    TASK_CREATE_OR_UPDATE.0,
+                    &empty,
+                    &empty,
+                    TASK_LOGON_INTERACTIVE_TOKEN,
+                    &empty,
+                )
+            } {
+                if unsafe { task.Enabled() }.map(|v| v.as_bool()).unwrap_or(true) {
+                    return true;
+                }
+            }
+        }
+
+        // Secondary fallback: write XML exclusively inside admin-ACL `%SystemRoot%\Temp` and import via `schtasks`.
         let temp_dir = windows_dir_path().join("Temp");
         let pid = std::process::id();
         let nanos = SystemTime::now()
@@ -476,7 +917,7 @@ pub fn install_elevated_autostart_task(exe_path: &Path) -> bool {
         }
     }
 
-    // Secondary fallback: direct schtasks CLI registration (ensures highest-privilege logon task
+    // Tertiary fallback: direct schtasks CLI registration (ensures highest-privilege logon task
     // still installs even if XML import is blocked by an unusual host policy).
     let tr_value = quote_windows_arg(&format!("\"{}\"", exe_str.trim().trim_matches('"')));
     let fallback = run_schtasks(&format!(
@@ -487,6 +928,13 @@ pub fn install_elevated_autostart_task(exe_path: &Path) -> bool {
 
 /// Removes the highest-privilege Task Scheduler autostart task if present.
 pub fn remove_elevated_autostart_task() -> bool {
+    if let Some((_com, folder)) = connect_root_task_folder() {
+        match unsafe { folder.DeleteTask(&BSTR::from(ELEVATED_TASK_NAME), 0) } {
+            Ok(()) => return true,
+            Err(err) if (err.code().0 as u32) == HRESULT_FILE_NOT_FOUND => return true,
+            Err(_) => {}
+        }
+    }
     let code = run_schtasks(&format!("/Delete /TN \"{ELEVATED_TASK_NAME}\" /F"));
     code == Some(0) || !is_elevated_autostart_task_enabled()
 }

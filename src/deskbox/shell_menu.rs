@@ -5,6 +5,7 @@ use std::mem::size_of;
 use std::path::PathBuf;
 use std::ptr::null_mut;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Once;
 use std::time::Duration;
 use windows::core::{Interface, HSTRING, PCSTR, PCWSTR};
@@ -16,17 +17,20 @@ use windows::Win32::UI::Shell::{
     ILFree, SHBindToParent, CMF_NORMAL, CMIC_MASK_PTINVOKE, CMINVOKECOMMANDINFOEX,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreatePopupMenu, DestroyMenu, SetForegroundWindow, TrackPopupMenuEx, HMENU, SW_SHOWNORMAL,
-    TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_DRAWITEM, WM_INITMENUPOPUP, WM_MEASUREITEM, WM_MENUCHAR,
+    CreatePopupMenu, DestroyMenu, DispatchMessageW, PeekMessageW, SetForegroundWindow,
+    TrackPopupMenuEx, TranslateMessage, HMENU, MSG, PM_REMOVE, SW_SHOWNORMAL, TPM_RETURNCMD,
+    TPM_RIGHTBUTTON, WM_DRAWITEM, WM_INITMENUPOPUP, WM_MEASUREITEM, WM_MENUCHAR,
 };
 
 const SHELL_CMD_FIRST: u32 = 100;
 const SHELL_CMD_LAST: u32 = 0x7FFF;
 const CMIC_MASK_UNICODE: u32 = 0x0000_4000;
+const CMIC_MASK_ASYNCOK: u32 = 0x0010_0000;
 const CMF_ITEMMENU_FLAG: u32 = 0x0000_0080;
 const CMF_ASYNCVERBSTATE_FLAG: u32 = 0x0000_0400;
 
 static PREWARM_ONCE: Once = Once::new();
+static PREWARM_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
 
 /// Result of tracking a native file right-click context menu.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -56,15 +60,19 @@ impl ActiveShellMenu {
         ) {
             return None;
         }
-        let guard = slot.try_borrow().ok()?;
-        let active = guard.as_ref()?;
-        if let Some(ref cm3) = active.cm3 {
+        // Clone COM pointers and drop the RefCell borrow BEFORE calling into arbitrary Shell COM code.
+        let (cm3, cm2) = {
+            let guard = slot.try_borrow().ok()?;
+            let active = guard.as_ref()?;
+            (active.cm3.clone(), active.cm2.clone())
+        };
+        if let Some(ref cm3) = cm3 {
             let mut lres = LRESULT(0);
             if unsafe { cm3.HandleMenuMsg2(msg, wparam, lparam, Some(&mut lres)) }.is_ok() {
                 return Some(lres);
             }
         }
-        if let Some(ref cm2) = active.cm2 {
+        if let Some(ref cm2) = cm2 {
             if msg != WM_MENUCHAR && unsafe { cm2.HandleMenuMsg(msg, wparam, lparam) }.is_ok() {
                 return Some(LRESULT(0));
             }
@@ -113,49 +121,89 @@ impl PreparedShellMenu {
     }
 }
 
-/// Pre-warms Windows Shell extension DLLs and COM verb handlers once on a background STA thread
-/// so the first user right-click inside DeskBox does not stall UI responsiveness.
+/// Pre-warms Windows Shell extension DLLs and COM verb handlers once on startup on a background
+/// STA thread so the first user right-click inside DeskBox does not stall UI responsiveness.
 pub fn spawn_shell_menu_prewarm_once() {
     PREWARM_ONCE.call_once(|| {
-        let _ = std::thread::Builder::new()
-            .name("deskbox-menu-prewarm".to_string())
-            .spawn(|| {
-                std::thread::sleep(Duration::from_millis(600));
-                prewarm_shell_extensions();
-            });
+        spawn_shell_menu_prewarm_with_delay(600);
     });
+}
+
+/// Re-warms Shell extension DLLs and COM verb handlers asynchronously after session unlock or
+/// system resume (when Windows has unloaded idle COM DLLs or trimmed working-set pages).
+/// Coalesced via `PREWARM_IN_FLIGHT` so overlapping unlock/resume events spawn at most one worker.
+pub fn spawn_shell_menu_prewarm_on_unlock() {
+    spawn_shell_menu_prewarm_with_delay(250);
+}
+
+fn spawn_shell_menu_prewarm_with_delay(delay_ms: u64) {
+    if PREWARM_IN_FLIGHT
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
+    let spawned = std::thread::Builder::new()
+        .name("deskbox-menu-prewarm".to_string())
+        .spawn(move || {
+            struct ClearGuard;
+            impl Drop for ClearGuard {
+                fn drop(&mut self) {
+                    PREWARM_IN_FLIGHT.store(false, Ordering::Release);
+                }
+            }
+            let _guard = ClearGuard;
+            if delay_ms > 0 {
+                std::thread::sleep(Duration::from_millis(delay_ms));
+            }
+            prewarm_shell_extensions();
+        });
+    if spawned.is_err() {
+        PREWARM_IN_FLIGHT.store(false, Ordering::Release);
+    }
+}
+
+unsafe fn pump_sta_messages() {
+    let mut msg = MSG::default();
+    while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+        let _ = TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
 }
 
 fn prewarm_shell_extensions() {
     unsafe {
         let com_ok = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
-        let file_probe = std::env::current_exe()
+        let exe_probe = std::env::current_exe()
             .ok()
             .filter(|p| p.exists())
             .unwrap_or_else(|| PathBuf::from(r"C:\Windows\System32\notepad.exe"));
+        let cfg_probe = super::config::portable_config_path();
         let dir_probe = PathBuf::from(r"C:\Windows");
 
-        for probe in [&file_probe, &dir_probe] {
-            if !probe.exists() {
-                continue;
-            }
-            for _ in 0..2 {
-                if let Some(cm) =
-                    bind_context_menu_for_paths(HWND::default(), std::slice::from_ref(probe))
-                {
-                    if let Ok(raw_menu) = CreatePopupMenu() {
-                        let hmenu = OwnedHMenu(raw_menu);
-                        let _ = cm.QueryContextMenu(
-                            hmenu.0,
-                            0,
-                            SHELL_CMD_FIRST,
-                            SHELL_CMD_LAST,
-                            CMF_NORMAL | CMF_ITEMMENU_FLAG | CMF_ASYNCVERBSTATE_FLAG,
-                        );
-                    }
+        let mut probes = vec![exe_probe, dir_probe];
+        if cfg_probe.exists() {
+            probes.push(cfg_probe);
+        }
+
+        for probe in &probes {
+            if let Some(cm) =
+                bind_context_menu_for_paths(HWND::default(), std::slice::from_ref(probe))
+            {
+                if let Ok(raw_menu) = CreatePopupMenu() {
+                    let hmenu = OwnedHMenu(raw_menu);
+                    let _ = cm.QueryContextMenu(
+                        hmenu.0,
+                        0,
+                        SHELL_CMD_FIRST,
+                        SHELL_CMD_LAST,
+                        CMF_NORMAL | CMF_ITEMMENU_FLAG | CMF_ASYNCVERBSTATE_FLAG,
+                    );
                 }
             }
+            pump_sta_messages();
         }
+        pump_sta_messages();
         if com_ok {
             CoUninitialize();
         }
@@ -244,7 +292,7 @@ pub fn track_prepared_shell_menu(
     let offset = (cmd - SHELL_CMD_FIRST) as usize;
     let ici = CMINVOKECOMMANDINFOEX {
         cbSize: size_of::<CMINVOKECOMMANDINFOEX>() as u32,
-        fMask: CMIC_MASK_UNICODE | CMIC_MASK_PTINVOKE,
+        fMask: CMIC_MASK_UNICODE | CMIC_MASK_PTINVOKE | CMIC_MASK_ASYNCOK,
         hwnd,
         lpVerb: PCSTR(offset as *const u8),
         lpVerbW: PCWSTR(offset as *const u16),
@@ -261,33 +309,26 @@ pub fn track_prepared_shell_menu(
 }
 
 fn bind_context_menu_for_paths(hwnd: HWND, paths: &[PathBuf]) -> Option<IContextMenu> {
-    let first_existing = paths.iter().find(|p| p.exists())?;
-    let first_parent_key = first_existing
-        .parent()
-        .map(|p| super::config::normalize_path_key(&p.to_string_lossy()));
-    let targets: Vec<&PathBuf> = if let Some(ref parent_key) = first_parent_key {
-        paths
-            .iter()
-            .filter(|p| {
-                p.exists()
-                    && p.parent().is_some_and(|par| {
-                        super::config::normalize_path_key(&par.to_string_lossy()) == *parent_key
-                    })
-            })
-            .collect()
-    } else {
-        // Drive roots (e.g. `C:\`) have no Path::parent(); bind the single item under This PC.
-        vec![first_existing]
-    };
-    if targets.is_empty() {
+    if paths.is_empty() {
         return None;
     }
 
-    let mut owned_full_pidls: Vec<OwnedPidl> = Vec::with_capacity(targets.len());
+    let mut owned_full_pidls: Vec<OwnedPidl> = Vec::with_capacity(paths.len());
     let mut parent_folder: Option<IShellFolder> = None;
-    let mut child_pidls: Vec<*const ITEMIDLIST> = Vec::with_capacity(targets.len());
+    let mut first_parent_key: Option<Option<String>> = None;
+    let mut child_pidls: Vec<*const ITEMIDLIST> = Vec::with_capacity(paths.len());
 
-    for path in targets {
+    // Bind directly via `ILCreateFromPathW` (avoiding redundant pre-check `Path::exists()` stats
+    // on potentially spun-down drives) and keep only items sharing the first valid item's parent.
+    for path in paths {
+        let parent_key = path
+            .parent()
+            .map(|p| super::config::normalize_path_key(&p.to_string_lossy()));
+        if let Some(ref expected) = first_parent_key {
+            if expected.is_none() || *expected != parent_key {
+                continue;
+            }
+        }
         let wide = HSTRING::from(path.as_os_str());
         let full_raw = unsafe { ILCreateFromPathW(&wide) };
         if full_raw.is_null() {
@@ -302,6 +343,7 @@ fn bind_context_menu_for_paths(hwnd: HWND, paths: &[PathBuf]) -> Option<IContext
                 continue;
             };
             parent_folder = Some(folder);
+            first_parent_key = Some(parent_key);
             ptr
         } else {
             unsafe { ILFindLastID(owned.0) }

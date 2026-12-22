@@ -6,11 +6,11 @@ use std::mem::size_of;
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, WAIT_OBJECT_0, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_PIXEL_FORMAT, D2D_SIZE_U,
 };
@@ -26,13 +26,16 @@ use windows::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBU
 use windows::Win32::System::Com::{
     CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED,
 };
+use windows::Win32::System::Threading::{CreateEventW, SetEvent, INFINITE};
 use windows::Win32::UI::Controls::{IImageList, ILD_TRANSPARENT};
 use windows::Win32::UI::Shell::{
     SHGetFileInfoW, SHGetImageList, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON, SHGFI_SYSICONINDEX,
     SHGFI_USEFILEATTRIBUTES, SHIL_EXTRALARGE, SHIL_JUMBO,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    DestroyIcon, DrawIconEx, GetIconInfo, IsWindow, PostMessageW, DI_NORMAL, HICON, ICONINFO,
+    DestroyIcon, DispatchMessageW, DrawIconEx, GetIconInfo, IsWindow, MsgWaitForMultipleObjectsEx,
+    PeekMessageW, PostMessageW, TranslateMessage, DI_NORMAL, HICON, ICONINFO, MSG,
+    MWMO_INPUTAVAILABLE, PM_REMOVE, QS_ALLINPUT,
 };
 
 const MAX_DECODED_CACHE_ENTRIES: usize = 768;
@@ -69,9 +72,48 @@ struct IconQueueState {
     shutdown: bool,
 }
 
+struct WakeEvent(HANDLE);
+
+unsafe impl Send for WakeEvent {}
+unsafe impl Sync for WakeEvent {}
+
+impl WakeEvent {
+    fn new() -> Option<Self> {
+        unsafe { CreateEventW(None, false, false, None).ok().map(Self) }
+    }
+
+    fn signal(&self) {
+        if !self.0.is_invalid() {
+            unsafe {
+                let _ = SetEvent(self.0);
+            }
+        }
+    }
+
+    fn handle(&self) -> HANDLE {
+        self.0
+    }
+}
+
+impl Drop for WakeEvent {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+            self.0 = HANDLE::default();
+        }
+    }
+}
+
+struct IconQueueShared {
+    state: Mutex<IconQueueState>,
+    wake: WakeEvent,
+}
+
 /// Shared asynchronous system-icon extraction service owned by `DeskBoxController`.
 pub struct IconService {
-    queue: Arc<(Mutex<IconQueueState>, Condvar)>,
+    queue: Option<Arc<IconQueueShared>>,
     result_rx: Receiver<IconResult>,
     worker: Option<JoinHandle<()>>,
     decoded: HashMap<String, (u64, Option<Arc<DecodedIcon>>)>,
@@ -80,13 +122,21 @@ pub struct IconService {
 
 impl IconService {
     pub fn new() -> Self {
-        let queue = Arc::new((Mutex::new(IconQueueState::default()), Condvar::new()));
         let (result_tx, result_rx) = mpsc::channel::<IconResult>();
-        let worker_queue = Arc::clone(&queue);
-        let worker = thread::Builder::new()
-            .name("DeskBoxIcons".into())
-            .spawn(move || icon_worker_loop(worker_queue, result_tx))
-            .ok();
+        let (queue, worker) = if let Some(wake) = WakeEvent::new() {
+            let shared = Arc::new(IconQueueShared {
+                state: Mutex::new(IconQueueState::default()),
+                wake,
+            });
+            let worker_queue = Arc::clone(&shared);
+            let handle = thread::Builder::new()
+                .name("DeskBoxIcons".into())
+                .spawn(move || icon_worker_loop(worker_queue, result_tx))
+                .ok();
+            (Some(shared), handle)
+        } else {
+            (None, None)
+        };
 
         Self {
             queue,
@@ -132,9 +182,10 @@ impl IconService {
         }
 
         self.worker.as_ref()?;
+        let queue = self.queue.as_ref()?;
 
-        let (lock, cvar) = &*self.queue;
-        if let Ok(mut state) = lock.lock() {
+        let mut should_wake = false;
+        if let Ok(mut state) = queue.state.lock() {
             let target = (notify_hwnd.0 as isize, notify_msg);
             if let Some(subs) = state.pending_targets.get_mut(key) {
                 if !subs.contains(&target) {
@@ -155,8 +206,11 @@ impl IconService {
                     path: path.to_path_buf(),
                     jumbo,
                 });
-                cvar.notify_one();
+                should_wake = true;
             }
+        }
+        if should_wake {
+            queue.wake.signal();
         }
         None
     }
@@ -172,11 +226,12 @@ impl IconService {
 
 impl Drop for IconService {
     fn drop(&mut self) {
-        let (lock, cvar) = &*self.queue;
-        if let Ok(mut state) = lock.lock() {
-            state.shutdown = true;
-            state.stack.clear();
-            cvar.notify_all();
+        if let Some(ref queue) = self.queue {
+            if let Ok(mut state) = queue.state.lock() {
+                state.shutdown = true;
+                state.stack.clear();
+            }
+            queue.wake.signal();
         }
         if let Some(handle) = self.worker.take() {
             let _ = handle.join();
@@ -266,13 +321,18 @@ fn evict_oldest_quarter<V>(map: &mut HashMap<String, (u64, V)>, count: usize) {
     }
 }
 
-fn icon_worker_loop(
-    queue: Arc<(Mutex<IconQueueState>, Condvar)>,
-    tx: Sender<IconResult>,
-) {
+unsafe fn pump_sta_messages() {
+    let mut msg = MSG::default();
+    while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+        let _ = TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+}
+
+fn icon_worker_loop(queue: Arc<IconQueueShared>, tx: Sender<IconResult>) {
     unsafe {
         let com_ok = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
-        let (lock, cvar) = &*queue;
+        let wake_handle = queue.wake.handle();
         let mut dirty_targets: HashSet<(isize, u32)> = HashSet::new();
         let mut batch_decoded = 0usize;
         let mut last_flush = Instant::now();
@@ -291,36 +351,38 @@ fn icon_worker_loop(
         let jumbo_list = SHGetImageList::<IImageList>(SHIL_JUMBO as i32).ok();
 
         'outer: loop {
-            let job = {
-                let Ok(mut state) = lock.lock() else {
+            pump_sta_messages();
+
+            let next_job = {
+                let Ok(mut state) = queue.state.lock() else {
                     break 'outer;
                 };
-                while state.stack.is_empty() && !state.shutdown {
-                    if !dirty_targets.is_empty() {
-                        drop(state);
-                        flush_notifications(&mut dirty_targets);
-                        batch_decoded = 0;
-                        last_flush = Instant::now();
-                        let Ok(relocked) = lock.lock() else {
-                            break 'outer;
-                        };
-                        state = relocked;
-                        if !state.stack.is_empty() || state.shutdown {
-                            break;
-                        }
-                    }
-                    let Ok(next) = cvar.wait(state) else {
-                        break 'outer;
-                    };
-                    state = next;
-                }
                 if state.shutdown {
                     break 'outer;
                 }
                 state.stack.pop_back()
             };
 
-            let Some(job) = job else {
+            let Some(job) = next_job else {
+                if !dirty_targets.is_empty() {
+                    flush_notifications(&mut dirty_targets);
+                    batch_decoded = 0;
+                    last_flush = Instant::now();
+                }
+                // Wait alertably while continuously pumping STA COM/DDE/broadcast messages so
+                // hidden COM/Shell windows on this thread never appear hung to `HWND_BROADCAST`.
+                let wait_handles = [wake_handle];
+                let wait = MsgWaitForMultipleObjectsEx(
+                    Some(&wait_handles),
+                    INFINITE,
+                    QS_ALLINPUT,
+                    MWMO_INPUTAVAILABLE,
+                );
+                if wait == WAIT_OBJECT_0 || wait.0 == WAIT_OBJECT_0.0 + 1 {
+                    pump_sta_messages();
+                } else {
+                    break 'outer;
+                }
                 continue;
             };
 
@@ -337,7 +399,7 @@ fn icon_worker_loop(
                 icon: extracted,
             });
 
-            let (targets, queue_empty) = if let Ok(mut state) = lock.lock() {
+            let (targets, queue_empty) = if let Ok(mut state) = queue.state.lock() {
                 let subs = state.pending_targets.remove(&job.key).unwrap_or_default();
                 (subs, state.stack.is_empty())
             } else {
@@ -363,6 +425,7 @@ fn icon_worker_loop(
         }
         drop(jumbo_list);
         drop(extralarge_list);
+        pump_sta_messages();
         if com_ok {
             CoUninitialize();
         }

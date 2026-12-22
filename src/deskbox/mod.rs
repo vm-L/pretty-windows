@@ -165,7 +165,7 @@ mod win {
     };
     use super::icons::IconService;
     use super::layout::clamp_box_bounds_to_work_area;
-    use super::shell_menu::spawn_shell_menu_prewarm_once;
+    use super::shell_menu::{spawn_shell_menu_prewarm_on_unlock, spawn_shell_menu_prewarm_once};
     use super::snap::{
         reflow_batch_auto_fit_chain, resolve_non_overlapping_move_rect, BoxRectPx, ChainBoxNode,
     };
@@ -471,7 +471,19 @@ mod win {
                     b.reattach_desktop_layer();
                 }
                 self.desktop_icons.reapply_after_shell_restart();
+                spawn_shell_menu_prewarm_on_unlock();
             }
+        }
+
+        /// Recovers DeskBox Z-order and asynchronously re-warms Windows Shell context-menu
+        /// extensions after a screen unlock or sleep resume so the first right-click never stalls.
+        pub fn on_session_unlocked(&mut self) {
+            if !self.config.enabled {
+                return;
+            }
+            spawn_shell_menu_prewarm_on_unlock();
+            self.desktop_icons.reapply_after_shell_restart();
+            self.sync_zorder_now();
         }
 
         /// Toggles system desktop icon visibility when the user double-clicks empty desktop space.

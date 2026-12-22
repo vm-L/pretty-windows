@@ -436,16 +436,23 @@ fn escape_xml_text(raw: &str) -> String {
 }
 
 /// Builds a Windows Task Scheduler 1.2 XML definition for UAC-free highest-privilege logon autostart.
-/// Binds `<UserId>` (SID) on both `<LogonTrigger>` and `<Principal>` as required by `InteractiveToken`,
-/// sets a 2-second logon delay for Explorer readiness, preserves battery/unlimited runtime settings,
+/// Uses `principal_user_id` (SID) on `<Principal>` as required by `InteractiveToken`, uses optional
+/// `DOMAIN\Username` on `<LogonTrigger>` (never a raw SID), sets a 3-second logon delay for
+/// Explorer readiness, preserves battery/unlimited runtime settings, uses normal priority (5),
 /// and configures `<WorkingDirectory>` to the executable's parent directory.
 #[cfg_attr(not(windows), allow(dead_code))]
 pub fn build_elevated_autostart_task_xml(
     exe_path: &str,
     working_dir: Option<&str>,
-    user_sid: &str,
+    principal_user_id: &str,
+    trigger_user_account: Option<&str>,
 ) -> String {
-    let escaped_sid = escape_xml_text(user_sid.trim());
+    let escaped_principal = escape_xml_text(principal_user_id.trim());
+    let trigger_user_line = trigger_user_account
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| format!("\n      <UserId>{}</UserId>", escape_xml_text(s)))
+        .unwrap_or_default();
     let trimmed_exe = exe_path.trim().trim_matches('"');
     let escaped_exe = escape_xml_text(trimmed_exe);
     let command_elem = if trimmed_exe.chars().any(char::is_whitespace) {
@@ -467,14 +474,13 @@ pub fn build_elevated_autostart_task_xml(
   </RegistrationInfo>
   <Triggers>
     <LogonTrigger>
-      <Enabled>true</Enabled>
-      <UserId>{escaped_sid}</UserId>
-      <Delay>PT2S</Delay>
+      <Enabled>true</Enabled>{trigger_user_line}
+      <Delay>PT3S</Delay>
     </LogonTrigger>
   </Triggers>
   <Principals>
     <Principal id="Author">
-      <UserId>{escaped_sid}</UserId>
+      <UserId>{escaped_principal}</UserId>
       <LogonType>InteractiveToken</LogonType>
       <RunLevel>HighestAvailable</RunLevel>
     </Principal>
@@ -496,7 +502,7 @@ pub fn build_elevated_autostart_task_xml(
     <RunOnlyIfIdle>false</RunOnlyIfIdle>
     <WakeToRun>false</WakeToRun>
     <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
-    <Priority>7</Priority>
+    <Priority>5</Priority>
   </Settings>
   <Actions Context="Author">
     <Exec>
@@ -1028,32 +1034,53 @@ mod tests {
 
     #[test]
     fn elevated_autostart_xml_includes_user_sid_delay_and_working_dir() {
+        let sid = "S-1-5-21-100-200-300-1001";
         let xml = build_elevated_autostart_task_xml(
             r"D:\MyTools\PrettyWindows\PrettyWindows.exe",
             Some(r"D:\MyTools\PrettyWindows"),
-            "S-1-5-21-100-200-300-1001",
+            sid,
+            Some(r"DESKTOP-PC\User"),
         );
-        assert!(xml.contains("<UserId>S-1-5-21-100-200-300-1001</UserId>"));
-        assert_eq!(
-            xml.matches("<UserId>S-1-5-21-100-200-300-1001</UserId>").count(),
-            2,
-            "UserId must appear in both LogonTrigger and Principal"
+        let (triggers_part, principals_part) = xml
+            .split_once("</Triggers>")
+            .expect("xml must contain </Triggers>");
+        assert!(
+            triggers_part.contains(r"<UserId>DESKTOP-PC\User</UserId>"),
+            "LogonTrigger should use DOMAIN\\Username"
         );
-        assert!(xml.contains("<Delay>PT2S</Delay>"));
+        assert!(
+            !triggers_part.contains(sid),
+            "LogonTrigger must never contain a raw SID"
+        );
+        assert!(
+            principals_part.contains("<UserId>S-1-5-21-100-200-300-1001</UserId>"),
+            "Principal should use SID"
+        );
+        assert!(xml.contains("<Delay>PT3S</Delay>"));
+        assert!(xml.contains("<Priority>5</Priority>"));
         assert!(xml.contains("<LogonType>InteractiveToken</LogonType>"));
         assert!(xml.contains("<RunLevel>HighestAvailable</RunLevel>"));
         assert!(xml.contains("<Command>D:\\MyTools\\PrettyWindows\\PrettyWindows.exe</Command>"));
         assert!(xml.contains("<WorkingDirectory>D:\\MyTools\\PrettyWindows</WorkingDirectory>"));
 
-        let spaced = build_elevated_autostart_task_xml(
+        let no_trigger_user = build_elevated_autostart_task_xml(
             r"C:\Program Files\Pretty & Windows\PrettyWindows.exe",
             Some(r"C:\Program Files\Pretty & Windows"),
             "S-1-5-21-1-2-3-1000",
+            None,
         );
-        assert!(spaced.contains(
+        let (nt_triggers, nt_principals) = no_trigger_user
+            .split_once("</Triggers>")
+            .expect("xml must contain </Triggers>");
+        assert!(
+            !nt_triggers.contains("<UserId>"),
+            "LogonTrigger should omit UserId when account name is unavailable"
+        );
+        assert!(nt_principals.contains("<UserId>S-1-5-21-1-2-3-1000</UserId>"));
+        assert!(no_trigger_user.contains(
             "<Command>&quot;C:\\Program Files\\Pretty &amp; Windows\\PrettyWindows.exe&quot;</Command>"
         ));
-        assert!(spaced.contains(
+        assert!(no_trigger_user.contains(
             "<WorkingDirectory>C:\\Program Files\\Pretty &amp; Windows</WorkingDirectory>"
         ));
     }

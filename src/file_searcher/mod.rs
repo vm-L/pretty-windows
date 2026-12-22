@@ -104,8 +104,7 @@ mod controller {
     use super::watcher::IgnoreWatcher;
     use super::help_sections;
     use crate::system::{
-        is_autostart_enabled, is_elevated_autostart_task_enabled, is_process_elevated,
-        set_autostart_enabled_mode,
+        is_autostart_enabled, is_process_elevated, set_autostart_enabled_mode,
     };
     use crate::ui::floating::layout::HotkeySpec;
     use crate::ui::floating::{ConfirmDialog, HotkeyRecorderPopup, InfoCard};
@@ -192,13 +191,6 @@ mod controller {
             };
 
             if cfg.enabled && is_process_elevated() {
-                // Upgrade HKCU Run autostart OR refresh an existing elevated task's executable path
-                // (in case PrettyWindows.exe was moved to a new directory) off the UI thread.
-                if is_autostart_enabled() || is_elevated_autostart_task_enabled() {
-                    std::thread::spawn(|| {
-                        let _ = set_autostart_enabled_mode(true, true);
-                    });
-                }
                 ctrl.start_engine();
             }
 

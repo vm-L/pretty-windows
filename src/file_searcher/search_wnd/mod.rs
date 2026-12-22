@@ -15,7 +15,7 @@ use super::shell_ops::{
     copy_text_to_clipboard, drag_file_out, show_native_context_menu, show_open_with_dialog,
     ActiveSearchShellMenu,
 };
-use crate::system::{open_containing_folder_deelevated, open_path_deelevated};
+use crate::system::{open_containing_folder_deelevated_async, open_path_deelevated_async};
 use crate::ui::floating::layout::{center_in_rect, ScreenRect, FLOATING_CARD_RADIUS_DIP};
 use crate::ui::floating::{monitor_work_and_dpi_at_cursor, FloatingSurface, FloatingTooltip};
 use crate::ui::{POPUP_ANIM_INTERVAL_MS, POPUP_FLOW_INTERVAL_MS};
@@ -1025,7 +1025,7 @@ fn execute_open_result(state: &Rc<RefCell<SearchWndState>>, index: usize) {
         let _ = ShowWindow(edit_hwnd, SW_HIDE);
     }
     record_usage_and_save(&config, &path);
-    let _ = open_path_deelevated(&path);
+    open_path_deelevated_async(&path);
 }
 
 fn execute_row_action(state: &Rc<RefCell<SearchWndState>>, index: usize, action: RowAction) {
@@ -1073,7 +1073,7 @@ fn execute_row_action(state: &Rc<RefCell<SearchWndState>>, index: usize, action:
                 let _ = ShowWindow(edit_hwnd, SW_HIDE);
             }
             record_usage_and_save(&config, &path);
-            let _ = open_containing_folder_deelevated(&path);
+            open_containing_folder_deelevated_async(&path);
         }
         RowAction::CopyPath => {
             let Some((hwnd, path, config)) = state.try_borrow().ok().and_then(|st| {

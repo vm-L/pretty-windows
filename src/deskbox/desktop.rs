@@ -28,7 +28,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, GetDoubleClickTime, VK_CONTROL, VK_MENU, VK_SHIFT,
 };
 use windows::Win32::UI::Shell::{
-    FileOpenDialog, IFileOpenDialog, IShellItem, SHFileOperationW, ShellExecuteW, FOF_ALLOWUNDO,
+    FileOpenDialog, IFileOpenDialog, IShellItem, SHFileOperationW, FOF_ALLOWUNDO,
     FOF_NOCONFIRMMKDIR, FOS_FORCEFILESYSTEM, FOS_PATHMUSTEXIST, FOS_PICKFOLDERS, FO_COPY, FO_MOVE,
     SHFILEOPSTRUCTW, SIGDN_FILESYSPATH,
 };
@@ -40,7 +40,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SendMessageTimeoutW, ShowWindow, WindowFromPoint, EVENT_SYSTEM_FOREGROUND,
     EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART, GA_ROOT, GWL_EXSTYLE, GW_HWNDNEXT,
     HWND_MESSAGE, MSG, SMTO_ABORTIFHUNG, SM_CXDOUBLECLK, SM_CYDOUBLECLK, SM_SWAPBUTTON, SW_HIDE,
-    SW_SHOW, SW_SHOWNORMAL, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_CLOSE, WM_DESTROY,
+    SW_SHOW, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_CLOSE, WM_DESTROY,
     WM_INPUT, WNDCLASSEXW, WINDOW_EX_STYLE, WINDOW_STYLE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
     WS_EX_TRANSPARENT,
 };
@@ -1019,54 +1019,26 @@ pub fn pick_folder_dialog(owner: HWND) -> Option<PathBuf> {
     }
 }
 
-/// Launches a file, folder, application, or shortcut using Windows Shell default verb.
-/// Delegates via non-elevated Explorer token when `PrettyWindows.exe` runs elevated so launched apps
-/// never inherit Administrator privileges.
+/// Launches a file, folder, application, or shortcut using Windows Shell default verb on the
+/// persistent STA `ShellLauncher` worker thread (de-elevated via Explorer's `IShellDispatch2`
+/// when running elevated so UI never blocks even after long lock/idle).
 pub fn open_item_in_shell(path: &Path) -> bool {
-    if crate::system::is_process_elevated() {
-        return crate::system::open_path_deelevated(&path.to_string_lossy());
+    let s = path.to_string_lossy();
+    if s.is_empty() {
+        return false;
     }
-    let target_wide = HSTRING::from(path.as_os_str());
-    let parent_wide = if path.is_file() {
-        path.parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .map(|p| HSTRING::from(p.as_os_str()))
-    } else {
-        None
-    };
-    let dir_ptr = parent_wide
-        .as_ref()
-        .map_or(PCWSTR::null(), |s| PCWSTR(s.as_ptr()));
-    let ret = unsafe {
-        ShellExecuteW(
-            None,
-            PCWSTR::null(),
-            PCWSTR(target_wide.as_ptr()),
-            PCWSTR::null(),
-            dir_ptr,
-            SW_SHOWNORMAL,
-        )
-    };
-    (ret.0 as isize) > 32
+    crate::system::open_path_deelevated_async(&s);
+    true
 }
 
-/// Opens a directory in Windows File Explorer (de-elevated when running as administrator).
+/// Opens a directory in Windows File Explorer asynchronously (de-elevated when running as admin).
 pub fn open_folder_in_explorer(dir: &Path) -> bool {
-    if crate::system::is_process_elevated() {
-        return crate::system::open_path_deelevated(&dir.to_string_lossy());
+    let s = dir.to_string_lossy();
+    if s.is_empty() {
+        return false;
     }
-    let dir_wide = HSTRING::from(dir.as_os_str());
-    let ret = unsafe {
-        ShellExecuteW(
-            None,
-            w!("open"),
-            PCWSTR(dir_wide.as_ptr()),
-            PCWSTR::null(),
-            PCWSTR::null(),
-            SW_SHOWNORMAL,
-        )
-    };
-    (ret.0 as isize) > 32
+    crate::system::open_path_deelevated_async(&s);
+    true
 }
 
 /// Moves or copies `sources` into `dest_dir` using Explorer's `SHFileOperationW` (supports Undo/conflicts).
